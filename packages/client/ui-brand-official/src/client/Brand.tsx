@@ -1,4 +1,4 @@
-import { IamBrandMark } from '@deepseek-ai/dsh-client-ui-primitives'
+import { IamBrandMark } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SidebarBrandMarkOwnerProps } from '@deepseek-ai/dsh-client-ui-sidebar/client'
 
 /**

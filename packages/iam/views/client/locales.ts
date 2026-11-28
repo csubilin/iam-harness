@@ -1,10 +1,10 @@
-import type {} from '@deepseek-ai/dsh-client-ui-slots'
+import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 // Two type-only imports, both erased: the shape of a refusal, and the shape of
 // the translator the slot machinery hands the pane.
 import type { HostReason } from '../shared/reasons'
 import type { Translate } from './core/embedded-view'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     iamMiningView: keyof typeof zh
   }

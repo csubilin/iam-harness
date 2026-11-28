@@ -1,4 +1,4 @@
-import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ReactElement, ReactNode } from 'react'
 
 /** Shared props for the artwork below; the default matches the harness's set. */

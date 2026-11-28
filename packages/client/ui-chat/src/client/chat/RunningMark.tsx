@@ -1,5 +1,5 @@
 /** The IAM mark, pulsing while a Turn runs. */
-import { IamBrandMark } from '@deepseek-ai/dsh-client-ui-primitives'
+import { IamBrandMark } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import css from './ChatView.module.css'
 
 /**

@@ -1,10 +1,10 @@
 // The composer remains in ConversationRoot so switching out of the blank-draft
 // phase does not remount its textarea.
 
-import type { ReactNode, RefObject } from 'react'
+import type { ReactNode, Ref } from 'react'
 import {
   IamBrandMark, IconChevronDownOutlineRegular, IconFolderCloseRegular, IconFolderOpenRegular,
-} from '@deepseek-ai/dsh-client-ui-primitives'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { workspaceTitleOf } from '@deepseek-ai/dsh-util-workspace-path'
 import type { ConversationContentProps } from '../contract/slots.ts'
 import css from './HeroShell.module.css'
@@ -35,7 +35,7 @@ export function workspaceLabel(cwd: string): string {
  * @returns the chip button element.
  */
 export function WorkspaceChip({ buttonRef, label, menuOpen = false, onClick, t }: {
-  buttonRef?: RefObject<HTMLButtonElement>
+  buttonRef?: Ref<HTMLButtonElement>
   label?: string | undefined
   menuOpen?: boolean
   onClick?: () => void
@@ -84,7 +84,7 @@ export function HeroShell({ t, renderSlot, headline, children }: HeroShellProps)
         <div className={css.headline}>
           {/* The product mark leads the headline: 38px square, gap 10. */}
           <span className={css.mark}>
-            {renderSlot('conversation.hero.brand.mark', { size: 38, className: css.mark }, {
+            {renderSlot('conversation.hero.brand.mark', { size: 38 }, {
               fallback: <IamBrandMark size={38} />,
             })}
           </span>
