@@ -1,26 +1,82 @@
-# mining-workspace — 组装 bundle
+---
+description: "The mining-workspace assembly bundle: one profile install brings the eight IAM mining plugins of a mining workspace into a dsh --profile surface."
+kind: "package-bundle"
+---
 
-装一个包等于装齐整套：
+# @deepseek-ai/iam-mining-workspace
+
+English | [中文](README.zh.md)
+
+## Summary
+
+Installing this bundle installs the whole mining workspace: import, render, views, brand, algorithm bridge, capability forge, app publisher and repository. The package carries no code of its own; its `cordis.patch.yml` inserts the eight rows, and each row's package owns that plugin. A profile that has drawings and mines to work with installs it once instead of naming each row. The `file:` dependencies suit a local source install; a published bundle needs versioned dependencies instead.
+
+## Table of Contents
+
+- [Use this package](#use-this-package)
+- [Understand the implementation](#understand-the-implementation)
+- [Further Exploration](#further-exploration)
+- [Model Experience](#model-experience)
+- [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
+- [Dev Note](#dev-note)
+
+-----
+
+<a id="use-this-package"></a>
+## Use this package
+
+### Install into a profile
 
 ```sh
 pnpm dsh plugin --profile web add <repo>/IAM/plugin/profile/mining-workspace
 ```
 
-它自己不含代码，`package.json` 的六个本地依赖随安装进入 profile，补丁再插入对应六行。
-当前 `file:` 依赖只适合本地源码安装；发布到制品库时须改成六个已发布包的版本依赖。
-安装前先构建六个插件包及 C++ 原生库。桥接包会携带匹配的 Python 绑定与内置工作流；
-运行时通过 `IAX_PLATFORM_ROOT` 或桥接插件的 `platformRoot` 指向含原生库构建产物的 IAX 根目录。
-`dsh.bundle.patch` 指向的 `cordis.patch.yml` 就是它的全部实质，
-`src/index.js` 只有一句 `export {}`。
+Installing one package installs the whole set. The `file:` dependencies enter the profile with the install, and the patch inserts the matching eight rows. Build the eight plugin packages and their C++ native libraries before installing; the bridge package carries the matching Python bindings and built-in workflows. At runtime, `IAX_PLATFORM_ROOT` or the bridge plugin's `platformRoot` points at an IAX root whose build output holds the native libraries.
 
-## 为什么用 JavaScript 而不是 TypeScript
+### What you get
 
-这个包里没有任何逻辑。别的包要编译是因为它们有代码；
-为了产出 `export {}` 而养一个构建脚本，是在为一个空的东西付维护成本。
-如果它将来长出 `apply()`，就按邻居的样子改成 TypeScript。
+The eight inserted rows: `iam-import`, `iam-render`, `iam-views`, `iam-brand`, `iam-algorithm-bridge`, `iam-capability-forge`, `iam-app-publisher` and `iam-mining-repository`. The patch also raises the preview pane's complete-file cap to the schema maximum so a real `.iamh` mine opens.
 
-## 新增模块时
+-----
 
-`manifest.json` 是清单：插件包、类型、来源、状态都记在那里。
-新增一个包时先在那里登记一行，再决定要不要进这个 bundle——
-进 bundle 意味着「有工作空间的场景都需要它」，而不是「它已经能用了」。
+<a id="understand-the-implementation"></a>
+## Understand the implementation
+
+`src/index.js` is a single `export {}`; `cordis.patch.yml`, named by `dsh.bundle.patch`, is the whole of the package's substance. The patch is both a list of inserted rows and configuration: the `workspace-files` row raises `maxFileBytes`, and the insert list names each package once.
+
+-----
+
+<a id="further-exploration"></a>
+## Further Exploration
+
+- [The platform as IAM Harness plugins](../../iam/README.md) — the eight packages this layer installs.
+- [Bundle package map](../README.md) — the other bundles and what each one composes.
+
+-----
+
+<a id="model-experience"></a>
+## Model Experience
+
+Indirectly, through each inserted row's package, which owns that row's model-facing behavior.
+
+#### KV Cache effect
+
+The bundle itself adds no request prefix; each inserted row's package owns any cache effect.
+
+## Known Limitations and Deferred Work
+
+- **The bundle is checkout-local** — its `file:` dependencies install only from a local source checkout; publishing to an artifact repository requires versioned dependencies on the eight published packages.
+- **The platform must be built first** — installing without the eight plugin builds and the C++ native libraries leaves the views and bridge unusable.
+- **The manifest records intent, not the install** — `packages/iam/manifest.json` lists each package's kind, origin and status; adding a package there does not add it to this bundle.
+
+<a id="dev-note"></a>
+### Dev Note
+
+<details>
+<summary>Working context for maintainers — click to expand</summary>
+
+**Why JavaScript rather than TypeScript.** The package has no logic. Other packages compile because they have code; nursing a build script to emit `export {}` pays maintenance cost for an empty thing. If it grows an `apply()`, convert it to TypeScript the way its neighbours are.
+
+**Adding a module.** `packages/iam/manifest.json` is the inventory: plugin packages, kinds, origins and status are recorded there. When adding a package, register a row there first, then decide whether it belongs in this bundle — belonging to the bundle means "every workspace scenario needs it", not "it works now".
+
+</details>

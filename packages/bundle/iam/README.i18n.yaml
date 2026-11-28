@@ -1,0 +1,43 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/bundle/iam/README.md
+/:
+  en: c40f131e076ebe2a
+  zh: 3eee0c91731cb839
+/deepseek-ai-iam-mining-workspace:
+  en: 60000c4e1979a38b
+  zh: cdc4834444b9177c
+/deepseek-ai-iam-mining-workspace/summary:
+  en: a583ebbc9563b50b
+  zh: 80299762cb18826f
+/deepseek-ai-iam-mining-workspace/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: f9eec6518f31908c
+/deepseek-ai-iam-mining-workspace/use-this-package:
+  en: bbff250eba0f1b89
+  zh: 0a618f05cc88ee2b
+/deepseek-ai-iam-mining-workspace/use-this-package/install-into-a-profile:
+  en: 5ed1fac0bdb9fd09
+  zh: 4718810742cb091e
+/deepseek-ai-iam-mining-workspace/use-this-package/what-you-get:
+  en: b07a9153def86492
+  zh: 595f8f685e86d15f
+/deepseek-ai-iam-mining-workspace/understand-the-implementation:
+  en: 32f25ed9e2cc3d2f
+  zh: 5c5ec5cc10b37079
+/deepseek-ai-iam-mining-workspace/further-exploration:
+  en: bd4c79041e1a7249
+  zh: a82da3319728b583
+/deepseek-ai-iam-mining-workspace/model-experience:
+  en: f6c4d2609b5f4bb6
+  zh: 869a9565a133fb01
+/deepseek-ai-iam-mining-workspace/model-experience/kv-cache-effect:
+  en: e6e907c99df7cd0a
+  zh: f19f2f84a5f95177
+/deepseek-ai-iam-mining-workspace/known-limitations-and-deferred-work:
+  en: a9fa6aed6fd1c155
+  zh: 13e25ca6d052aa4a
+/deepseek-ai-iam-mining-workspace/known-limitations-and-deferred-work/dev-note:
+  en: 0cdd2c4b85e664fe
+  zh: d5f6343a23059c1a
