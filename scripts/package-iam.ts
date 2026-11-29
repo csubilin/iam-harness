@@ -163,8 +163,9 @@ if (process.platform === 'win32') {
   const key = Object.keys(env).find(name => name.toLowerCase() === 'path') ?? 'PATH'
   env[key] = `${system32};${env[key] ?? ''}`
 }
-// The committed wasm views must match the platform build they came from.
-pnpm(['run', 'check:iam-views'], env)
+// The wasm views are C++ build output and travel only with the package: refresh
+// vendor/ from the IAX build now, before release:pack turns it into a tarball.
+pnpm(['run', 'sync:iam-views'], env)
 const explicitTarget = forwarded.find(argument => TARGET_NAMES.has(argument))
 const target = explicitTarget ?? (process.platform === 'win32' ? 'win-x64' : process.arch === 'arm64' ? 'mac-arm64' : 'mac-x64')
 if (target === 'win-x64') {

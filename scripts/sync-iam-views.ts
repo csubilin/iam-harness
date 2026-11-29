@@ -1,4 +1,7 @@
-/** Copy the IAX wasm view output into the IAM package vendor directory, or verify it. */
+/**
+ * Copy the IAX wasm view output into the IAM package vendor directory at
+ * packaging time, or verify an existing copy against the IAX build.
+ */
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
@@ -25,23 +28,30 @@ const { values } = parseArgs({
   },
 })
 const source = resolve(values.source ?? process.env.IAX_WASM_VIEWS
-  ?? join(ROOT, '..', 'IAX', 'build', 'bin', 'wasm', 'views'))
+  ?? join(process.env.IAX_ROOT ?? join(ROOT, '..', 'IAX'), 'build', 'bin', 'wasm', 'views'))
 
-// A checkout without the platform build skips: the committed copy stands in.
+// The vendor copy is C++ build output and is not committed. Packaging refreshes
+// it from the IAX build when one is present, and otherwise ships a complete
+// local copy; a checkout with neither is the only skip.
 if (!existsSync(source)) {
-  console.log(`iam views: skipped, no IAX wasm build at ${source}`)
-  process.exit(0)
+  const absent = FILES.filter(file => !existsSync(join(VENDOR, file)))
+  if (values.check || absent.length === 0) {
+    console.log(`iam views: skipped, no IAX wasm build at ${source}`)
+    process.exit(0)
+  }
+  throw new Error(`iam views: no IAX wasm build at ${source} and vendor/ is missing ${absent.join(', ')}; `
+    + 'build the IAX web target or set IAX_WASM_VIEWS')
 }
 const missing = FILES.filter(file => !existsSync(join(source, file)))
 if (missing.length > 0) throw new Error(`iam views: ${source} is missing ${missing.join(', ')}`)
 
 if (values.check) {
   const stale = FILES.filter((file) => {
-    const committed = join(VENDOR, file)
-    return !existsSync(committed) || !readFileSync(committed).equals(portable(file, readFileSync(join(source, file))))
+    const vendored = join(VENDOR, file)
+    return !existsSync(vendored) || !readFileSync(vendored).equals(portable(file, readFileSync(join(source, file))))
   })
   if (stale.length > 0) {
-    throw new Error(`iam views: the committed vendor is stale (${stale.join(', ')}); run pnpm run sync:iam-views`)
+    throw new Error(`iam views: the vendor copy is stale (${stale.join(', ')}); run pnpm run sync:iam-views`)
   }
   console.log(`iam views: ${String(FILES.length)} file(s) match ${source}`)
 } else {

@@ -12,7 +12,7 @@ IAM 矿山插件原先在独立的 IAX 仓库 `IAM/plugin` 下开发，又被复
 
 本仓库的 `packages/iam` 是唯一源码。IAX 只保留平台部分（wasm 视图源码、原生库、Python 算法、`Host`/`ViewCore`），并在 `IAM/plugin/README.md` 留下指针。它的 `build.sh`/`build.ps1` 把插件构建委托给本仓库（`IAM_HARNESS_ROOT`，默认 `../iam-harness`），node:test 套件也迁到 `packages/iam/tests`（`pnpm run test:iam`）。
 
-唯一仍跨仓库的生成物是 wasm 视图产物。`pnpm run sync:iam-views` 把 `IamDrawingView.*` 和 `IamMiningView.*` 从 IAX 构建目录（`IAX_WASM_VIEWS`，默认同级 `IAX/build/bin/wasm/views`）复制到 `packages/iam/views/vendor`；`pnpm run check:iam-views` 比较已提交的副本，并纳入 `iam` 构建 gate。两者在没有 IAX 构建树时都会跳过。IAX 的 `build.sh build web` 已在构建过程中执行同一次复制。
+唯一仍跨仓库的生成物是 wasm 视图产物。它是 C++ 构建产物，不入库：`pnpm run package:iam` 打包时先运行 `pnpm run sync:iam-views`，把 `IamDrawingView.*` 和 `IamMiningView.*` 从 IAX 构建目录（`IAX_WASM_VIEWS`，默认同级 `IAX/build/bin/wasm/views`）复制到 `packages/iam/views/vendor`；既没有该构建树、也没有完整的本地副本时打包会明确报错。`pnpm run check:iam-views` 在有 IAX 构建树时比较本地副本，并纳入 `iam` 构建 gate，没有构建树时跳过。IAX 的 `build.sh build web` 已在构建过程中执行同一次复制。
 
 ## 影响
 

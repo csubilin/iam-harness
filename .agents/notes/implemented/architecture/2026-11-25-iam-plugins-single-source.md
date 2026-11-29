@@ -23,11 +23,13 @@ the platform (wasm view sources, native libraries, Python algorithms,
 `packages/iam/tests` (`pnpm run test:iam`).
 
 The one generated artifact that still crosses the boundary is the wasm view
-output. `pnpm run sync:iam-views` copies `IamDrawingView.*` and
-`IamMiningView.*` from the IAX build (`IAX_WASM_VIEWS`, default sibling
-`IAX/build/bin/wasm/views`) into `packages/iam/views/vendor`;
-`pnpm run check:iam-views` compares the committed copy and is part of the `iam`
-artifact gate. Both skip when no IAX build tree is present. The IAX
+output. It is C++ build output and is not committed: `pnpm run package:iam`
+runs `pnpm run sync:iam-views` while packing, which copies `IamDrawingView.*`
+and `IamMiningView.*` from the IAX build (`IAX_WASM_VIEWS`, default sibling
+`IAX/build/bin/wasm/views`) into `packages/iam/views/vendor`; packaging fails
+when neither that build nor a complete local copy is present.
+`pnpm run check:iam-views` compares a local copy against the IAX build in the
+`iam` artifact gate and skips when no build tree is present. The IAX
 `build.sh build web` already runs the same copy as part of its build.
 
 ## Consequences
