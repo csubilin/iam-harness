@@ -32,11 +32,8 @@
       "status": "active",
       "answersFor": [
         ".iamp",
-        ".iaxp",
         ".iam",
-        ".iaxm",
-        ".iamh",
-        ".iaxh5"
+        ".iamh"
       ],
       "nativePayload": [
         "IamDrawingView.wasm",

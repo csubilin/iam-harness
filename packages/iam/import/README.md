@@ -8,7 +8,7 @@ script, or a headless run.
 |---|---|---|
 | `import_mine` | `.dmb` block model, `.dmf` and `.dmg` drawing databases | `.iamh` store, or `.iam` / `.iamp` for the selected part |
 | `import_drawing` | `.dwg`, `.dxf` | `.iamp`, this platform's own drawing format |
-| `describe_drawing` | `.iamp` / `.iaxp`, attached Drawing document or selection | nothing — `scope=structure` returns the existing file projection; `scope=entities` returns common paged entity JSON |
+| `describe_drawing` | `.iamp`, attached Drawing document or selection | nothing — `scope=structure` returns the existing file projection; `scope=entities` returns common paged entity JSON |
 
 Entity queries accept `source=file|document|selection`. File queries use `path`
 (legacy `source=<absolute path>` still works). Document/selection queries need

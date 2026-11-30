@@ -59,7 +59,7 @@ export const VIEW_DOMAINS: readonly ViewDomain[] = [
     id: 'drawing',
     route: '/iam-drawingview',
     page: 'IamDrawingView.html',
-    extensions: ['iamp', 'iaxp'],
+    extensions: ['iamp'],
     toolPrefix: 'iam_drawing',
     describeTool: 'describe_drawing',
     previewId: '@deepseek-ai/iam-drawingview',
@@ -70,11 +70,11 @@ export const VIEW_DOMAINS: readonly ViewDomain[] = [
     route: '/iam-miningview',
     page: 'IamMiningView.html',
     // `.iamh` is in the list even though the WebAssembly build cannot read it:
-    // the browser half splits these two suffixes into their own `renderer`
-    // preview, so opening one reads nothing and offers the native editor
-    // immediately instead of waiting on a read that cannot produce a picture.
-    extensions: ['iam', 'iaxm', 'iamh', 'iaxh5'],
-    columnarExtensions: ['iamh', 'iaxh5'],
+    // the browser half splits it into its own `renderer` preview, so opening one
+    // reads nothing and offers the native editor immediately instead of waiting
+    // on a read that cannot produce a picture.
+    extensions: ['iam', 'iamh'],
+    columnarExtensions: ['iamh'],
     toolPrefix: 'iam_mining',
     describeTool: 'iam_mine_describe',
     openTool: 'iam_mining_show',

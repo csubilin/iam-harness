@@ -549,24 +549,11 @@ export function ViewerView(props: ViewerProps): JSX.Element {
  * host is the capability a native launch is authorised by. It never calls
  * `start()`, so no page instance is opened and no event channel is established
  * until a launch asks for one.
- *
- * IT ALSO SERVES THE DESKTOP DOCUMENT PREVIEW (`autoLaunch`), for every domain
- * rather than only the columnar suffixes: there, opening a document IS opening
- * its native window, and the pane is the one that says so. The name is
- * historical; the shape -- no frame, native actions, status line -- is the same.
  */
 export interface ColumnarViewerProps extends DocumentBodyProps {
   /** Which of the package's domains this pane is showing. */
   readonly domain: ViewDomain
   readonly t: Translate
-  /**
-   * Start the native editor as soon as the host reports it can.
-   *
-   * The desktop document preview sets this, because on that carrier opening a
-   * document IS opening its native window. The columnar pane leaves it unset
-   * and waits for a click.
-   */
-  readonly autoLaunch?: boolean
 }
 
 export function ColumnarStoreView(props: ColumnarViewerProps): JSX.Element {
@@ -575,8 +562,6 @@ export function ColumnarStoreView(props: ColumnarViewerProps): JSX.Element {
   const [status, setStatus] = useState(() => props.t('columnarReady'))
   const [failed, setFailed] = useState(false)
   const [nativeNotice, setNativeNotice] = useState<string | null>(null)
-  /** The host's answer; null while it is being asked. */
-  const [available, setAvailable] = useState<boolean | null>(null)
   const name = basenameOf(props.resourceAddress)
   const headerTarget = useHeaderTarget(containerRef, props.resourceAddress)
 
@@ -603,7 +588,6 @@ export function ColumnarStoreView(props: ColumnarViewerProps): JSX.Element {
     let live = true
     void bridge.nativeCapability().then((answer) => {
       if (!live) return
-      setAvailable(answer.available)
       const notice = answer.available ? null : refusalText(props.t, answer)
       setNativeNotice(notice)
       if (notice !== null) report(notice, 'failure')
@@ -631,16 +615,6 @@ export function ColumnarStoreView(props: ColumnarViewerProps): JSX.Element {
       answer.ok || answer.code === 'alreadyOpen' ? 'status' : 'failure')
     })
   }, [report])
-
-  // The desktop document preview opens the native window by itself. A remount
-  // (switching tabs and back) asks again; the host's one-window claim answers
-  // alreadyOpen, which the pane states without treating it as a fault.
-  const autoLaunched = useRef(false)
-  useEffect(() => {
-    if (props.autoLaunch !== true || available !== true || autoLaunched.current) return
-    autoLaunched.current = true
-    launchNative('browse')
-  }, [available, launchNative, props.autoLaunch])
 
   // The header strip: the native actions, or the one glyph that explains why
   // there are none. Same portal and same styles as the viewer above, because
@@ -672,12 +646,10 @@ export function ColumnarStoreView(props: ColumnarViewerProps): JSX.Element {
           dialog laid over one. */}
       <div ref={containerRef} style={COLUMNAR_BODY}>
         <div style={COLUMNAR_CARD}>
-          <span style={COLUMNAR_TEXT}>{props.autoLaunch === true ? name : props.t('columnarStore', { name })}</span>
-          {nativeNotice !== null ? (
-            <span style={COLUMNAR_TEXT}>{nativeNotice}</span>
-          ) : props.autoLaunch === true ? null : (
-            <span style={COLUMNAR_TEXT}>{props.t('columnarUseNative')}</span>
-          )}
+          <span style={COLUMNAR_TEXT}>{props.t('columnarStore', { name })}</span>
+          <span style={COLUMNAR_TEXT}>
+            {nativeNotice === null ? props.t('columnarUseNative') : nativeNotice}
+          </span>
           {nativeNotice === null ? (
             <div style={COLUMNAR_ACTIONS}>
               <button type="button" style={COLUMNAR_ACTION} onClick={() => launchNative('browse')}>
@@ -697,41 +669,6 @@ export function ColumnarStoreView(props: ColumnarViewerProps): JSX.Element {
       </div>
     </div>
   )
-}
-
-/**
- * The body every IAM document preview registers.
- *
- * On the desktop carrier, opening a document means opening its native window:
- * the host reports whether it can start one, which is the same answer that
- * gates the launch route. Every other carrier embeds the wasm view, which is
- * the preview the web build has always shown.
- *
- * The capability is asked before anything is mounted, so the desktop never
- * pays for a wasm frame it is not going to show, and the web never flashes a
- * native pane it cannot use.
- */
-export function PreviewBody(props: ViewerProps): JSX.Element | null {
-  const [native, setNative] = useState<boolean | null>(null)
-  useEffect(() => {
-    const bridge = new ViewEventBridge({
-      route: props.domain.route,
-      resourceAddress: props.resourceAddress,
-      frame: () => null,
-      report: () => undefined,
-      t: props.t,
-    })
-    let live = true
-    void bridge.nativeCapability().then((answer) => {
-      if (live) setNative(answer.available)
-    })
-    return () => {
-      live = false
-      bridge.dispose()
-    }
-  }, [props.domain.route, props.resourceAddress, props.t])
-  if (native === null) return null
-  return native ? <ColumnarStoreView {...props} autoLaunch /> : <ViewerView {...props} />
 }
 
 /**

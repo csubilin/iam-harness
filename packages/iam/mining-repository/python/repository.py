@@ -117,7 +117,7 @@ class Refused(Exception):
 
 def container_of(path):
     """Which container a document is, from its own name."""
-    return COLUMNAR if Path(path).suffix.lower() in (".iamh", ".iaxh5") else PORTABLE
+    return COLUMNAR if Path(path).suffix.lower() == ".iamh" else PORTABLE
 
 
 # --------------------------------------------------------------------------

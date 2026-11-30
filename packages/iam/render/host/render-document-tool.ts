@@ -274,7 +274,7 @@ export function createRenderDocumentTool(config: RenderPluginConfig = {}): RawTo
       properties: {
         document: {
           type: 'string',
-          description: 'Absolute path to the document (.iam, .iamh, .iamp, .iaxp).',
+          description: 'Absolute path to the document (.iam, .iamh, .iamp).',
         },
         out: {
           type: 'string',

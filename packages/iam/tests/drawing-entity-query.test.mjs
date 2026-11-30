@@ -92,7 +92,7 @@ test('the read-only CLI rejects foreign inputs and resumes handle pages without 
     const damaged = resolve(space.root, 'damaged.iamp')
     writeFileSync(damaged, 'invalid native drawing')
     assert.notEqual((await run(queryExecutable, [damaged, '--out', output])).code, 0)
-    const alias = resolve(space.root, 'drawing.iaxp')
+    const alias = resolve(space.root, 'drawing-copy.iamp')
     writeFileSync(alias, original)
     assert.equal((await run(queryExecutable, [alias, '--out', output])).code, 0)
   })

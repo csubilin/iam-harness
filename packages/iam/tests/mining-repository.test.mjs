@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, linkSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, describe, test } from 'node:test'
@@ -185,54 +185,6 @@ describe('MiningRepository host half', () => {
       assert.equal(after_.mtimeMs, before.mtimeMs)
       assert.match(text, /面板/)
     }, )
-
-  test('a portable .iam opens in the native editor on a desktop that has one',
-    { skip: !PLATFORM && SKIP }, async (t) => {
-      // No real editor is started: the executable NAME is filled with a
-      // hardlink to a tiny program of the platform's own, which exits as soon
-      // as it is spawned. What is asserted is the routing -- the tool chose
-      // the editor, not the panel -- and that the card says so.
-      const bin = mkdtempSync(join(tmpdir(), 'iam-native-bin-'))
-      const executable = join(bin, process.platform === 'win32' ? 'IamMining.exe' : 'IamMining')
-      const stand_in = process.platform === 'win32'
-        ? process.env.ComSpec ?? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe')
-        : '/bin/true'
-      try {
-        linkSync(stand_in, executable)
-      } catch {
-        rmSync(bin, { recursive: true, force: true })
-        t.skip(`cannot hardlink ${stand_in} on this machine`)
-        return
-      }
-      const previous = process.env.IAM_NATIVE_DIR
-      process.env.IAM_NATIVE_DIR = bin
-      try {
-        const tools = mount({ fontsDir: bin }, WORKSPACE, 'desktop')
-        const { value, meta } = await call(tools, { project: 'test1.iam', elements: [OREBODY] })
-        assert.equal(value.ok, true, `expected the editor, got: ${value.refused ?? ''}`)
-        assert.equal(value.opened, 'native')
-        assert.equal(value.container, 'iam')
-        assert.equal(meta.opened, 'native')
-        if (typeof value.pid === 'number') {
-          try { process.kill(value.pid) } catch { /* already exited */ }
-        }
-      } finally {
-        if (previous === undefined) delete process.env.IAM_NATIVE_DIR
-        else process.env.IAM_NATIVE_DIR = previous
-        rmSync(bin, { recursive: true, force: true })
-      }
-    })
-
-  test('without a usable editor a portable .iam falls back to the panel',
-    { skip: !PLATFORM && SKIP }, async () => {
-      const tools = mount({ nativeBinDir: 'D:/no/such/directory', fontsDir: 'D:/no/such/fonts' },
-        WORKSPACE, 'desktop')
-      const { value, meta } = await call(tools, { project: 'test1.iam', elements: [OREBODY] })
-      assert.equal(value.ok, true)
-      assert.equal(value.opened, 'panel')
-      assert.equal(value.relative_path, 'test1.iam')
-      assert.equal(meta.opened, 'panel')
-    })
 
   test('present:false leaves the card and does not ask for the panel to open',
     { skip: !PLATFORM && SKIP }, async () => {

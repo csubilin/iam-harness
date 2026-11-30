@@ -729,7 +729,7 @@ export function createDrawingDescriptionTool(config: ImportPluginConfig): RawToo
   return {
     name: 'describe_drawing',
     description:
-      'Read drawing structure or entities from a .iamp/.iaxp file, the current drawing document, or the live view selection. ' +
+      'Read drawing structure or entities from a .iamp file, the current drawing document, or the live view selection. ' +
       'Entity JSON includes text, coordinates, geometry, loaded database handles, original file record indices, and document digest. Import DWG/DXF explicitly first.',
     parameters: {
       type: 'object',
@@ -737,7 +737,7 @@ export function createDrawingDescriptionTool(config: ImportPluginConfig): RawToo
       required: ['source'],
       properties: {
         source: { type: 'string', description: 'file, document, or selection. A legacy absolute .iamp path is also accepted as file.' },
-        path: { type: 'string', description: 'Absolute .iamp/.iaxp path when source=file.' },
+        path: { type: 'string', description: 'Absolute .iamp path when source=file.' },
         scope: {
           type: 'string', enum: ['structure', 'entities'],
           description: 'Files default to structure; document/selection default to entities. Structure uses the existing file projection.',
