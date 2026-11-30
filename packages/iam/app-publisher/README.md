@@ -14,7 +14,7 @@
 
 ```
 <out>/
-  IamMining.exe + 同目录 DLL
+  IamMining.exe + IamDrawing.exe + 同目录 DLL   （两个查看器都带：结果属于哪类就用哪个）
   Fonts/  resource/                  （部署里存在时）
   workflows/<name>/manifest.json + workflow.py
   python/bridge.py
@@ -35,6 +35,10 @@
 - **`out` 按 workspace 解析，且必须留在 workspace 内**；workspace 根、`.git`、
   `.iax`、`.agents` 本身不允许被替换。已存在且非空的目录需要 `force` 才替换。
 - 发布出的 APP 通过 `python/bridge.py` 直接运行流程：**不需要 Harness 安装，也不需要模型端点**。
+- **成功运行后直接打开成果。** 结果里的 `run.result_path` 或 `artifacts[]` 指向
+  `.iam/.iamh/.iamp` 时，APP 自动用对应的查看器打开它（当前 exe
+  类型不符时用目录里的另一个），用户不需要手工去找文件；CSV/JSON 这类查看器画不了
+  的结果仍留在结果对话框里。两个 exe 都在发布目录内，发布时缺一个就拒绝。
 - 运行时必须自带流程 `import` 的包（例如 numpy）；平台自己的 `iam/`、`iam_algorithms/`
   和 `bridge.py` 由发布器复制，不会从目标机借用。
 - 相对路径与解释器都不猜：缺哪个就点名哪个。

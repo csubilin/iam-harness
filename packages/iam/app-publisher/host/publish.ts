@@ -351,6 +351,12 @@ export function publish(options: PublishOptions): PublishResult {
   const executableName = baseExecutableName(options.base)
   const executablePath = join(options.nativeDirectory, executableName)
   requireFile(executablePath, 'the base executable')
+  // The other viewer travels too: a run whose result is the other domain's
+  // document opens with the other program, and it must be beside this one.
+  const otherBase = options.base === 'mining' ? 'drawing' : 'mining'
+  const otherExecutableName = baseExecutableName(otherBase)
+  const otherExecutablePath = join(options.nativeDirectory, otherExecutableName)
+  requireFile(otherExecutablePath, `the ${otherBase} viewer`)
   requireFile(options.bridgePath, 'bridge.py')
   requireFile(join(options.algorithmsRoot, 'iam_algorithms', '__init__.py'), 'the iam_algorithms package')
   requireFile(join(options.iamRoot, 'iam', '__init__.py'), 'the iam package')
@@ -374,6 +380,7 @@ export function publish(options: PublishOptions): PublishResult {
   mkdirSync(output, { recursive: true })
 
   cpSync(executablePath, join(output, executableName))
+  cpSync(otherExecutablePath, join(output, otherExecutableName))
   for (const entry of readdirSync(options.nativeDirectory, { withFileTypes: true })) {
     if (entry.isFile() && entry.name.toLowerCase().endsWith('.dll')) {
       cpSync(join(options.nativeDirectory, entry.name), join(output, entry.name))

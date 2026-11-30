@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 
@@ -10,7 +10,7 @@ after(cleanup)
 const publisher = await loadToolHost('app-publisher', ['tools', 'publish'])
 const { name, inject, apply } = publisher.index
 const { APP_PUBLISH } = publisher.tools
-const { resolvePublishSources } = publisher.publish
+const { baseExecutableName, resolvePublishSources } = publisher.publish
 
 /** Mount the plugin the way a profile does, with an optional session seam. */
 function mount(config = {}, workingDirectory) {
@@ -61,6 +61,7 @@ function fixture() {
   const nativeDirectory = join(root, 'native')
   mkdirSync(nativeDirectory, { recursive: true })
   writeFileSync(join(nativeDirectory, process.platform === 'win32' ? 'IamMining.exe' : 'IamMining'), 'exe')
+  writeFileSync(join(nativeDirectory, process.platform === 'win32' ? 'IamDrawing.exe' : 'IamDrawing'), 'exe')
   writeFileSync(join(nativeDirectory, 'IAXCoreRuntime.dll'), 'dll')
 
   const pythonDirectory = join(root, 'python')
@@ -115,6 +116,10 @@ test('publishes the selected workflows into a folder the native host reads', asy
   assert.equal(value.ok, true)
   assert.equal(value.workflows.join(','), 'orebody-report,orebody-model')
   const output = value.output
+  // Both viewers travel: a result whose type is the other domain's opens with
+  // the other program, without asking the user to find one.
+  assert.ok(existsSync(join(output, baseExecutableName('mining'))))
+  assert.ok(existsSync(join(output, baseExecutableName('drawing'))))
   assert.ok(existsSync(join(output, 'IAXCoreRuntime.dll')))
   assert.ok(existsSync(join(output, 'python', 'vendor', 'iam_algorithms', '__init__.py')))
   assert.ok(existsSync(join(output, 'python-runtime', 'python.exe')))
@@ -244,5 +249,18 @@ test('fails the call when the deployment has no base executable', async () => {
     () => tools.registered.get(APP_PUBLISH).execute(
       { out: 'dist/app' }, { signal: new AbortController().signal }),
     /base executable is missing/,
+  )
+})
+
+test('fails the call when the other viewer is missing', async () => {
+  // A mining app carries IamDrawing too: a drawing result opens with it, and
+  // publishing without it would leave that result unopenable.
+  const { workspace, config } = fixture()
+  rmSync(join(config.nativeDir, baseExecutableName('drawing')))
+  const tools = mount(config, { ensure: async () => workspace })
+  await assert.rejects(
+    () => tools.registered.get(APP_PUBLISH).execute(
+      { out: 'dist/app' }, { signal: new AbortController().signal }),
+    /drawing viewer is missing/,
   )
 })
