@@ -131,13 +131,18 @@ the WebGPU patch.
 
 ## What the two view plugins do
 
-1. **Show the view.** The preview pane embeds the platform's WebAssembly view
-   for every document the browser build can read, on Desktop and Web alike.
-   There is one preview path, so the two carriers cannot disagree about what a
-   document looks like. A columnar `.iamh`/`.iaxh5` store is the one exception,
-   and the harness is told about it: that preview is registered as `renderer`,
-   so opening one reads no bytes and mounts no frame — the pane offers the
-   native editor immediately instead of waiting for a read it cannot use.
+1. **Show the view.** On the Web carrier the preview pane embeds the platform's
+   WebAssembly view for every document the browser build can read. On the
+   desktop carrier, an opening request starts the document's native editor
+   (`IamDrawing` / `IamMining`) directly whenever the host reports one, because
+   the full local renderer is what "open" means there; the pane reports that it
+   opened there instead of mounting a wasm frame. A columnar `.iamh`/`.iaxh5`
+   store is the one
+   document neither carrier's browser view can read, and the harness is told
+   about it: that preview is registered as `renderer`, so opening one reads no
+   bytes and mounts no frame — on the Web the pane offers the desktop recourse
+   instead of waiting for a read it cannot use, and the desktop opens it
+   natively like every other IAM document.
 2. **Report what the user does.** Selection changes, committed edits, undos,
    redos, refusals and saves travel from the view to the session's record over a
    validated channel. Both the embedded view and the standalone native editor
@@ -151,9 +156,11 @@ the WebGPU patch.
    `iam_view_selection` is not a merge, it is the second plugin failing to load.
    The prefix is built in `host/index.ts` and passed into `host/tools.ts`, so the
    two copies of that file stay identical.
-4. **Offer the native editor.** On the desktop carrier the user can start the
-   standalone IAX program for a document, in Browse or Edit mode, for a full
-   local renderer and for `.iamh` (HDF5, which the WebAssembly build cannot read).
+4. **Open the native editor.** On the desktop carrier, opening a document starts
+   the standalone IAX program for it in Browse mode without a click, so the
+   user gets the full local renderer (and `.iamh`, HDF5, which the WebAssembly
+   build cannot read). The pane keeps the Browse/Edit actions for a second
+   window or a switch to editing.
    A document has at most ONE native window: the pane's launch route and
    `iam_mining_show` consult the same process-wide claim, so a second open is
    refused until that window closes.

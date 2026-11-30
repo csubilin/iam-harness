@@ -292,6 +292,29 @@ const ERASE_TYPES = [
   'composite',
 ] as const
 
+/**
+ * Start the native editor, or the sentence that says why it did not start.
+ *
+ * The one-window rule is the host's, not this tool's: a second show for a
+ * document already up is a refusal the caller reads, not a second window.
+ */
+function startNative(project: string, selection: string, config: RepositoryPluginConfig):
+  { ok: true; pid: number | undefined } | { ok: false; refused: string } {
+  const started = launchNative(project, selection, config)
+  if (started.ok) return { ok: true, pid: started.pid }
+  const refusal = started.refusal
+  if (refusal.code === 'alreadyOpen') {
+    return { ok: false, refused: 'This document is already open in the native editor. '
+      + 'Close that window before opening it again.' }
+  }
+  if (refusal.code === 'spawnFailed') {
+    return { ok: false, refused: `The native editor could not be started: ${refusal.detail}` }
+  }
+  return { ok: false, refused: `The native editor is not configured on this machine (${refusal.code}`
+    + `${refusal.detail === undefined ? '' : ': ' + refusal.detail}). Set nativeBinDir, `
+    + 'IAM_NATIVE_DIR, and the fonts directory.' }
+}
+
 export function miningShowTool(config: RepositoryPluginConfig, probe?: WorkspaceProbe,
   carrier?: () => string | undefined): RawToolDefinition {
   /** Whether the native editor can be started here, which is what a .iamh needs. */
@@ -300,17 +323,18 @@ export function miningShowTool(config: RepositoryPluginConfig, probe?: Workspace
   return {
     name: MINING_SHOW,
     description:
-      'Show part of a Mining project: the elements you name, in the panel beside the conversation (or, for a ' +
-      'columnar store on the desktop, in the native editor). Use it when the user asks to SEE something -- ' +
+      'Show part of a Mining project: the elements you name, in the panel beside the conversation, or in the ' +
+      'native editor on the desktop app. Use it when the user asks to SEE something -- ' +
       '"显示矿体", "把这几条巷道打开看看" -- after you have resolved what they named to element ids with ' +
       'iam_mine_describe.\n\n' +
       'IT OPENS THE PROJECT ITSELF. The panel loads the document and is then told which items to draw, so ' +
       'nothing is copied and no second file is made; a second call for the same document re-points the SAME ' +
       'panel and only changes what is shown. The camera is framed on the selection, so what you asked for ' +
       'fills the view rather than being hidden inside the whole mine.\n\n' +
-      'TWO CONTAINERS, TWO ANSWERS. A portable `.iam` opens in the panel on both carriers. A columnar `.iamh` ' +
-      'cannot: the browser view links no HDF5 reader, so on the web it is refused and on the desktop the ' +
-      'native editor is started with the same selection. Either way the source project is only ever read. ' +
+      'TWO CONTAINERS, TWO ANSWERS. A portable `.iam` opens in the panel on the web; on the desktop app it ' +
+      'opens in the native editor with the same selection, and in the panel when no editor is configured. A ' +
+      'columnar `.iamh` cannot be shown in the browser at all: on the web it is refused, and on the desktop ' +
+      'the native editor is started with the same selection. Either way the source project is only ever read. ' +
       'THE NATIVE EDITOR OPENS A DOCUMENT ONCE: a later show call for the same file is refused until that ' +
       'window is closed, so do not retry it -- tell the user the window is already up.',
     parameters: {
@@ -383,21 +407,11 @@ export function miningShowTool(config: RepositoryPluginConfig, probe?: Workspace
             selection: elements,
           }
         }
-        const started = launchNative(String(resolved.project), selection, config)
+        const started = startNative(String(resolved.project), selection, config)
         if (started.ok === false) {
-          const refusal = started.refusal
-          // One document, one window: a repeat show is refused by name rather
-          // than starting a second editor, and the agent can say what to close.
-          const refused = refusal.code === 'alreadyOpen'
-            ? 'This document is already open in the native editor. Close that window before opening it again.'
-            : refusal.code === 'spawnFailed'
-              ? `The native editor could not be started: ${refusal.detail}`
-              : `The native editor is not configured on this machine (${refusal.code}`
-                + `${refusal.detail === undefined ? '' : ': ' + refusal.detail}). Set nativeBinDir, `
-                + 'IAM_NATIVE_DIR, and the fonts directory.'
           return {
             ok: false,
-            refused,
+            refused: started.refused,
             container: 'iamh',
             selection: elements,
           }
@@ -405,6 +419,20 @@ export function miningShowTool(config: RepositoryPluginConfig, probe?: Workspace
         return { ok: true, opened: 'native', pid: started.pid, container: 'iamh',
           project: resolved.project, title: label, selection: elements,
           counts: resolved.counts }
+      }
+
+      // A portable document opens in the native editor on a desktop that has
+      // one, for the same reason a columnar store does: the user asked to SEE
+      // it, and the editor is the full renderer. A desktop without a usable
+      // editor (a development shell with no IAM_NATIVE_DIR, say) still has the
+      // panel, so that case falls through instead of refusing.
+      if (isDesktop() && nativeAvailability(config) === null) {
+        const started = startNative(String(resolved.project), selection, config)
+        if (started.ok === false) {
+          return { ok: false, refused: started.refused, container: resolved.container, selection: elements }
+        }
+        return { ok: true, opened: 'native', pid: started.pid, container: resolved.container,
+          project: resolved.project, title: label, selection: elements, counts: resolved.counts }
       }
 
       const relativePath = workspaceRelative(String(resolved.project), workspace)

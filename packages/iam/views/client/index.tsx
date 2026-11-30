@@ -6,7 +6,7 @@ import { useEffect, useState } from 'react'
 // and it is not in the table.  See scripts/build.mjs.
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import { selectedDomains, type ViewDomain } from '../host/domains'
-import { ColumnarStoreView, ViewerView, type DocumentBodyProps } from './components/ViewerView'
+import { ColumnarStoreView, PreviewBody, type DocumentBodyProps } from './components/ViewerView'
 import { MiningShowRow, type ObservableLike, type ShowRowInjected } from './components/MiningShowRow'
 import { MINING_SHOW } from './core/mining-show'
 import { type Appearance, observeAppearance, readAppearance } from './core/appearance'
@@ -90,10 +90,12 @@ export function apply(ctx: Context, config: ClientConfig = {}): void {
        * either changes (see `EmbeddedView.attach` — the appearance is part of the
        * URL, and a URL cannot be changed under a running wasm instance).
        */
+      // The desktop carrier opens these documents in their native editor;
+      // PreviewBody asks the host which carrier this is and picks the pane.
       const Body = (props: DocumentBodyProps): JSX.Element => {
         const [appearance, setAppearance] = useState<Appearance>(readAppearance)
         useEffect(() => observeAppearance(setAppearance), [])
-        return <ViewerView {...props} domain={domain} appearance={appearance} />
+        return <PreviewBody {...props} domain={domain} appearance={appearance} />
       }
 
       ctx.effect(() =>
@@ -127,7 +129,7 @@ export function apply(ctx: Context, config: ClientConfig = {}): void {
       }))
 
       const ColumnarBody = (props: DocumentBodyProps): JSX.Element =>
-        <ColumnarStoreView {...props} domain={domain} />
+        <ColumnarStoreView {...props} domain={domain} autoLaunch />
 
       ctx.effect(() =>
         ctx.slots.inject('sidebar.right.tab.document', () =>
