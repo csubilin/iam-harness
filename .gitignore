@@ -62,3 +62,4 @@ packages/iam/views/vendor/
 /Heap.*.heapsnapshot
 /report.*.json
 packages/iam/
+docs/patent/
