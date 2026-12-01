@@ -84,7 +84,7 @@
     }
   ],
   "acceptance": [
-    "TODO: 结果里的每个数值都能在 result.json 找到出处。 / Every number in the report can be traced to result.json.",
+    "TODO: 结果里的每个数值都是原始数值，不是格式化后的字符串。 / Every value in the report is a raw number, never a formatted string.",
     "TODO: 每个产物的 bytes 与 sha256 都记录在 result.json.artifacts 里。 / Every artifact's bytes and sha256 are recorded in result.json.artifacts.",
     "TODO: 推不出来的参数由人给；缺参数时拒绝并说明，不给默认值。 / Non-inferable parameters come from a person; a missing one is refused, never defaulted.",
     "TODO: 只跑选中的步骤；跳过的步骤不会被当成已执行，先决输出缺失时拒绝而不是静默补跑。 / Only selected steps run; a skipped step is never treated as executed, and a missing prerequisite refuses instead of silently re-running."
@@ -92,11 +92,11 @@
   "acceptance_checks": [
     {
       "id": "numbers_from_result",
-      "assert": "set(report_numeric_literals) <= set(result_numeric_paths)"
+      "assert": "all(isinstance(value, (int, float)) for value in [result.metrics[key] for key in result.metrics])"
     },
     {
       "id": "artifacts_recorded",
-      "assert": "all(a.sha256 and a.bytes for a in result.artifacts)"
+      "assert": "all(artifact['sha256'] and artifact['bytes'] for artifact in result.artifacts)"
     },
     {
       "id": "required_inputs_recorded",
@@ -104,7 +104,7 @@
     },
     {
       "id": "steps_recorded",
-      "assert": "result.run.steps.requested == sorted(set(result.run.steps.executed) | set(result.run.steps.skipped))"
+      "assert": "all(step in result.run.steps.executed or step in result.run.steps.skipped for step in result.run.steps.requested) and all(step in result.run.steps.requested for step in result.run.steps.executed)"
     }
   ],
   "produces": {

@@ -884,6 +884,30 @@ print(json.dumps(dict(fractions=[s["fraction"] for s in dense["intervals"][0]["i
     const found = await call(tools, 'iam_algorithm_search', { query: 'user.sample', workspace })
     assert.equal(found.json.entry_count, 1)
     assert.equal(found.json.families[0].entries[0].provenance, 'workspace')
+    // One malformed manifest is reported beside the valid entries, not allowed
+    // to make the whole user algorithm directory undiscoverable.
+    const broken = join(workspace, '.iax', 'algorithms', 'broken')
+    mkdirSync(broken, { recursive: true })
+    writeFileSync(join(broken, 'manifest.json'), '{ not json')
+    const withErrors = await call(tools, 'iam_algorithm_search',
+      { query: 'user.sample', workspace })
+    assert.equal(withErrors.json.entry_count, 1)
+    assert.equal(withErrors.json.workspace_errors.length, 1)
+    assert.match(withErrors.json.workspace_errors[0].path, /broken/)
+    // A colliding id is reported too; the built-in wins and the rest of the
+    // workspace directory remains usable.
+    const collision = join(workspace, '.iax', 'algorithms', 'collision')
+    mkdirSync(collision, { recursive: true })
+    writeFileSync(join(collision, 'manifest.json'), JSON.stringify({
+      id: 'geometry.boolean.intersection', operation: 'geometry.boolean',
+      title: 'Shadow', inputs: [], result_schema: { type: 'object' },
+    }))
+    writeFileSync(join(collision, 'algorithm.py'), 'def run(**kwargs):\n    return {}\n')
+    const withCollision = await call(tools, 'iam_algorithm_search',
+      { query: 'user.sample', workspace })
+    assert.equal(withCollision.json.entry_count, 1)
+    assert.ok(withCollision.json.workspace_errors.some(
+      (error) => /collides with built-in/.test(error.error)))
     const described = await call(tools, 'iam_algorithm_describe', { id: 'user.sample', workspace })
     assert.equal(described.json.execution, 'iam_algorithm_run')
     assert.match(described.json.entry.source_sha256, /^[0-9a-f]{64}$/)
@@ -1288,7 +1312,12 @@ describe('freezing keeps the manifest a contract, not a bag of fields', () => {
 
   async function frozenRun(workspace, code = 'print(1)') {
     const ran = await call(mount({ workspace }), 'iam_program_run', { code, workspace })
-    return ran.json.record.id
+    const id = ran.json.record.id
+    // Freeze evaluates acceptance_checks against this; a run that declares
+    // checks without a result cannot be frozen.
+    writeFileSync(join(workspace, '.iax', 'runs', id, 'result.json'),
+      JSON.stringify({ value: 1, artifacts: [], verdicts: [] }))
+    return id
   }
 
   test('a misspelt extension field is refused with the field it meant', async () => {
@@ -1367,6 +1396,69 @@ describe('freezing keeps the manifest a contract, not a bag of fields', () => {
     assert.equal(manifest.status, 'active')
     assert.equal(manifest.requires_catalog, 54)
     assert.deepEqual(manifest.acceptance_checks.map((check) => check.id), ['one', 'two'])
+  })
+
+  test('freeze gates on acceptance and records the result it gated on', async () => {
+    const workspace = mkdtemp('bridge-ws-')
+    const tools = mount({ workspace })
+    const run = await frozenRun(workspace)
+    const resultPath = join(workspace, '.iax', 'runs', run, 'result.json')
+    const manifest = contract({
+      acceptance: ['positive'],
+      acceptance_checks: [{ id: 'positive', assert: 'result.value > 0' }],
+    })
+
+    writeFileSync(resultPath, JSON.stringify({ value: 0, artifacts: [], verdicts: [] }))
+    await assert.rejects(
+      () => call(tools, 'iam_workflow_freeze', {
+        name: 'gated', run, workspace, confirmed: true, manifest,
+      }),
+      /acceptance checks failed: positive/,
+    )
+    assert.equal(existsSync(join(workspace, '.iax', 'workflows', 'gated')), false,
+      'a refused freeze wrote the workflow directory')
+
+    writeFileSync(resultPath, JSON.stringify({ value: 2, artifacts: [], verdicts: [] }))
+    const { json } = await call(tools, 'iam_workflow_freeze', {
+      name: 'gated', run, workspace, confirmed: true, manifest,
+    })
+    assert.equal(json.frozen, true)
+    const frozen = JSON.parse(readFileSync(
+      join(workspace, '.iax', 'workflows', 'gated', 'manifest.json'), 'utf8'))
+    assert.equal(frozen.acceptance_evidence.passed, true)
+    assert.equal(frozen.acceptance_evidence.checks[0].id, 'positive')
+    assert.equal(frozen.acceptance_evidence.result.path,
+      `.iax/runs/${run}/result.json`.replaceAll('\\', '/'))
+    assert.match(frozen.acceptance_evidence.result.sha256, /^[0-9a-f]{64}$/)
+  })
+
+  test('freeze finds the result.json the run wrote', async () => {
+    // A real program writes its result where it was told to; the run record
+    // lists it as an artifact, and that is what the checks must be run against.
+    const workspace = mkdtemp('bridge-ws-')
+    const tools = mount({ workspace })
+    const ran = await call(tools, 'iam_program_run', {
+      workspace,
+      code: [
+        'import json, os',
+        'from pathlib import Path',
+        "root = Path(os.environ['IAX_EXECUTION_WORKSPACE'])",
+        "(root / 'out' / 'gated').mkdir(parents=True, exist_ok=True)",
+        "(root / 'out' / 'gated' / 'result.json').write_text(",
+        "    json.dumps({'value': 2, 'artifacts': [], 'verdicts': []}), encoding='utf-8')",
+      ].join('\n'),
+    })
+    const { json } = await call(tools, 'iam_workflow_freeze', {
+      name: 'found-result', run: ran.json.record.id, workspace, confirmed: true,
+      manifest: contract({
+        acceptance: ['positive'],
+        acceptance_checks: [{ id: 'positive', assert: 'result.value > 0' }],
+      }),
+    })
+    assert.equal(json.frozen, true)
+    const manifest = JSON.parse(readFileSync(
+      join(workspace, '.iax', 'workflows', 'found-result', 'manifest.json'), 'utf8'))
+    assert.equal(manifest.acceptance_evidence.result.path, 'out/gated/result.json')
   })
 
   test('a manifest can freeze as a draft, and a bad status is refused', async () => {
@@ -1471,6 +1563,53 @@ describe('freezing keeps the manifest a contract, not a bag of fields', () => {
     }
   })
 
+  test('a draft freeze can be retried at the same version', async () => {
+    // A failure between the bridge freeze and the lock/skill leaves a draft
+    // carrying the source hash.  Retrying the same run must complete it rather
+    // than demanding a version bump that would look like a published history
+    // entry.
+    const workspace = mkdtemp('bridge-ws-')
+    const tools = mount({ workspace })
+    const run = await frozenRun(workspace, 'print("draft")')
+    const manifest = contract({ version: '0.1.0', status: 'draft' })
+    const first = await call(tools, 'iam_workflow_freeze', {
+      name: 'retry', run, workspace, confirmed: true, manifest,
+    })
+    assert.equal(first.json.status, 'draft')
+    const second = await call(tools, 'iam_workflow_freeze', {
+      name: 'retry', run, workspace, confirmed: true, manifest,
+    })
+    assert.equal(second.json.frozen, true)
+    assert.equal(second.json.status, 'draft')
+    assert.equal(second.json.retried, true)
+    assert.equal(second.json.replaced, null)
+  })
+
+  test('a replaced version archives the whole capability and its lock', async () => {
+    const workspace = mkdtemp('bridge-ws-')
+    const tools = mount({ workspace })
+    const first = await frozenRun(workspace, 'print("one")')
+    await call(tools, 'iam_workflow_freeze', {
+      name: 'evolve', run: first, workspace, confirmed: true,
+      manifest: contract({ version: '1.0.0' }),
+    })
+    const root = join(workspace, '.iax', 'workflows', 'evolve')
+    writeFileSync(join(root, 'report-spec.json'), '{"version":"1"}')
+    const lockDirectory = join(workspace, '.iax', 'specs')
+    mkdirSync(lockDirectory, { recursive: true })
+    writeFileSync(join(lockDirectory, 'evolve.lock.json'), '{"schema":"test"}')
+
+    const second = await frozenRun(workspace, 'print("two")')
+    await call(tools, 'iam_workflow_freeze', {
+      name: 'evolve', run: second, workspace, confirmed: true,
+      manifest: contract({ version: '1.1.0' }),
+    })
+    assert.equal(readFileSync(join(root, 'versions', '1.0.0', 'report-spec.json'), 'utf8'),
+      '{"version":"1"}')
+    assert.equal(readFileSync(join(root, 'versions', '1.0.0', 'lock.json'), 'utf8'),
+      '{"schema":"test"}')
+  })
+
   test('a directory with no recorded version keeps the old refusal', async () => {
     const workspace = mkdtemp('bridge-ws-')
     const tools = mount({ workspace })
@@ -1514,10 +1653,291 @@ describe('freezing keeps the manifest a contract, not a bag of fields', () => {
   })
 })
 
+describe('published packages and catalog gates', () => {
+  const python = process.env.IAX_PYTHON
+    ?? process.env.PYTHON
+    ?? (process.platform === 'win32' ? 'python' : 'python3')
+
+  test('a verified package runs isolated, and a tampered manifest is refused', () => {
+    // A copied bridge makes PACKAGE_ROOT the app root, which is how the
+    // published app locates publish.json beside python/bridge.py.
+    const root = mkdtemp('bridge-package-')
+    const pythonDirectory = join(root, 'python')
+    mkdirSync(pythonDirectory, { recursive: true })
+    cpSync(join(pluginRoot, 'algorithm-bridge', 'python', 'bridge.py'),
+      join(pythonDirectory, 'bridge.py'))
+    const workflows = join(root, 'workflows')
+    const demo = join(workflows, 'demo')
+    mkdirSync(demo, { recursive: true })
+    const workflowPath = join(demo, 'workflow.py')
+    writeFileSync(workflowPath, 'def run(**kwargs):\n    return {"value": 1}\n')
+    const manifestPath = join(demo, 'manifest.json')
+    const manifest = {
+      workflow_version: 1, name: 'demo', entry: 'workflow.py', title: 't', answers: 'a',
+      inputs: {}, steps: [{ n: 1, does: 'run' }], acceptance: ['returns'], status: 'active',
+    }
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2))
+    const digest = path => createHash('sha256').update(readFileSync(path)).digest('hex')
+    writeFileSync(join(root, 'publish.json'), JSON.stringify({
+      workflows: [{
+        name: 'demo',
+        manifestSha256: digest(manifestPath),
+        entrySha256: digest(workflowPath),
+      }],
+    }))
+    const workspace = join(root, 'workspace')
+    mkdirSync(workspace, { recursive: true })
+    const run = (flags) => spawnSync(python, [
+      '-X', 'utf8', join(pythonDirectory, 'bridge.py'), 'workflow-run',
+      '--name', 'demo', '--directory', workflows, '--workspace', workspace,
+      '--arguments', '{}', '--timeout-seconds', '30', ...flags,
+    ], { encoding: 'utf8', env: { ...process.env } })
+
+    const ok = run(['--verify-package', '--isolate', '--trusted-package'])
+    assert.equal(ok.status, 0, ok.stderr)
+    const parsed = JSON.parse(ok.stdout)
+    assert.equal(parsed.ok, true)
+    assert.deepEqual(parsed.report, { value: 1 })
+
+    writeFileSync(manifestPath, JSON.stringify({ ...manifest, title: 'tampered' }, null, 2))
+    const refused = run(['--verify-package', '--isolate', '--trusted-package'])
+    assert.equal(refused.status, 0, refused.stderr)
+    const answer = JSON.parse(refused.stdout)
+    assert.equal(answer.ok, false)
+    assert.match(answer.refused, /changed after publication|manifest hash/i)
+  })
+
+  test('--verify-package checks the acceptance evidence in the manifest and receipt', () => {
+    const root = mkdtemp('bridge-package-')
+    const pythonDirectory = join(root, 'python')
+    mkdirSync(pythonDirectory, { recursive: true })
+    cpSync(join(pluginRoot, 'algorithm-bridge', 'python', 'bridge.py'),
+      join(pythonDirectory, 'bridge.py'))
+    const workflows = join(root, 'workflows')
+    const accepted = join(workflows, 'accepted')
+    mkdirSync(accepted, { recursive: true })
+    const workflowPath = join(accepted, 'workflow.py')
+    writeFileSync(workflowPath, 'def run(**kwargs):\n    return {"value": 1}\n')
+    const evidence = {
+      result: { path: '.iax/runs/run-20261101-120000-pkg/result.json', sha256: 'a'.repeat(64) },
+      passed: true,
+      checks: [{ id: 'positive', value: null, threshold: null, pass: true,
+        measured: 'assert: result.value > 0' }],
+    }
+    const manifestPath = join(accepted, 'manifest.json')
+    const manifest = {
+      workflow_version: 1, name: 'accepted', entry: 'workflow.py', title: 't', answers: 'a',
+      inputs: {}, steps: [{ n: 1, does: 'run' }], acceptance: ['positive'],
+      acceptance_checks: [{ id: 'positive', assert: 'result.value > 0' }],
+      acceptance_evidence: evidence, status: 'active',
+    }
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2))
+    const digest = path => createHash('sha256').update(readFileSync(path)).digest('hex')
+    const receiptPath = join(root, 'publish.json')
+    const receipt = acceptanceEvidence => ({
+      workflows: [{
+        name: 'accepted',
+        manifestSha256: digest(manifestPath),
+        entrySha256: digest(workflowPath),
+        ...(acceptanceEvidence === undefined ? {} : { acceptanceEvidence }),
+      }],
+    })
+    writeFileSync(receiptPath, JSON.stringify(receipt(evidence)))
+    const workspace = join(root, 'workspace')
+    mkdirSync(workspace, { recursive: true })
+    const run = () => spawnSync(python, [
+      '-X', 'utf8', join(pythonDirectory, 'bridge.py'), 'workflow-run',
+      '--name', 'accepted', '--directory', workflows, '--workspace', workspace,
+      '--arguments', '{}', '--timeout-seconds', '30',
+      '--verify-package', '--isolate', '--trusted-package',
+    ], { encoding: 'utf8', env: { ...process.env } })
+
+    const ok = run()
+    assert.equal(ok.status, 0, ok.stderr)
+    assert.equal(JSON.parse(ok.stdout).ok, true)
+
+    writeFileSync(receiptPath, JSON.stringify(receipt(undefined)))
+    const missing = run()
+    assert.equal(missing.status, 0, missing.stderr)
+    assert.match(JSON.parse(missing.stdout).refused, /different acceptance evidence/)
+
+    writeFileSync(receiptPath, JSON.stringify(receipt({ ...evidence, checks: [] })))
+    const disagreeing = run()
+    assert.equal(disagreeing.status, 0, disagreeing.stderr)
+    assert.match(JSON.parse(disagreeing.stdout).refused,
+      /records no verdicts|different acceptance evidence/)
+  })
+
+  test('a workflow that requires a newer catalog is refused before it runs', async () => {
+    const workspace = mkdtemp('bridge-ws-')
+    const directory = join(workspace, '.iax', 'workflows', 'needs-catalog')
+    mkdirSync(directory, { recursive: true })
+    writeFileSync(join(directory, 'workflow.py'),
+      'raise SystemExit("the workflow must not run")\n')
+    writeFileSync(join(directory, 'manifest.json'), JSON.stringify({
+      workflow_version: 1, name: 'needs-catalog', entry: 'workflow.py',
+      title: 't', answers: 'a', inputs: {}, steps: [{ n: 1, does: 'run' }],
+      acceptance: ['returns'], status: 'active', requires_catalog: 999999,
+    }))
+    const { json } = await call(mount({ workspace }), 'iam_workflow_run',
+      { name: 'needs-catalog', workspace })
+    assert.equal(json.ok, false)
+    assert.match(json.refused, /requires algorithm catalog 999999|cannot report/)
+  })
+
+  test('the workspace lock refuses a live owner and releases its own', () => {
+    const script = [
+      'import importlib.util, json, os, shutil, sys, tempfile, time',
+      'spec = importlib.util.spec_from_file_location("bridge_under_test", sys.argv[1])',
+      'module = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(module)',
+      'root = tempfile.mkdtemp()',
+      'locks = os.path.join(root, ".iax", "locks")',
+      'os.makedirs(locks)',
+      'lock = os.path.join(locks, "workspace.lock")',
+      'os.mkdir(lock)',
+      'with open(os.path.join(lock, "owner.json"), "w", encoding="utf-8") as stream:',
+      '    json.dump({"pid": os.getpid(), "purpose": "test", "started": time.time()}, stream)',
+      'try:',
+      '    with module.workspace_lock(root, "test", timeout=0.2):',
+      '        pass',
+      'except RuntimeError as error:',
+      '    refused = str(error)',
+      'else:',
+      '    refused = None',
+      'shutil.rmtree(lock)',
+      'with module.workspace_lock(root, "test", timeout=1):',
+      '    held = os.path.isdir(lock)',
+      'released = not os.path.exists(lock)',
+      'print(json.dumps({"refused": refused, "held": held, "released": released}))',
+    ].join('\n')
+    const result = spawnSync(python, ['-c', script,
+      join(pluginRoot, 'algorithm-bridge', 'python', 'bridge.py')], { encoding: 'utf8' })
+    assert.equal(result.status, 0, result.stderr)
+    const parsed = JSON.parse(result.stdout)
+    assert.match(parsed.refused, /another capability operation/)
+    assert.equal(parsed.held, true)
+    assert.equal(parsed.released, true)
+  })
+})
+
+describe('acceptance checks', () => {
+  test('checks run against the report and their verdicts are recorded', async () => {
+    const workspace = mkdtemp('bridge-ws-')
+    const directory = join(workspace, '.iax', 'workflows', 'checked')
+    mkdirSync(directory, { recursive: true })
+    writeFileSync(join(directory, 'workflow.py'),
+      'def run(**kwargs):\n    return {"value": 2, "artifacts": [], "verdicts": []}\n')
+    writeFileSync(join(directory, 'manifest.json'), JSON.stringify({
+      workflow_version: 1, name: 'checked', entry: 'workflow.py',
+      title: 't', answers: 'a', inputs: {},
+      steps: [{ n: 1, does: 'run' }], acceptance: ['value is positive'],
+      acceptance_checks: [
+        { id: 'positive', assert: 'result.value > 0' },
+        { id: 'too-large', assert: 'result.value > 5' },
+        { id: 'unsafe', assert: '__import__("os").system("echo nope")' },
+      ],
+      status: 'active',
+    }))
+    const { json } = await call(mount({ workspace }), 'iam_workflow_run',
+      { name: 'checked', workspace })
+    assert.equal(json.ok, true)
+    assert.equal(json.acceptance.passed, false)
+    assert.equal(json.acceptance.checks.length, 3)
+    const positive = json.acceptance.checks.find((check) => check.id === 'positive')
+    assert.equal(positive.pass, true)
+    const tooLarge = json.acceptance.checks.find((check) => check.id === 'too-large')
+    assert.equal(tooLarge.pass, false)
+    const unsafe = json.acceptance.checks.find((check) => check.id === 'unsafe')
+    assert.equal(unsafe.pass, false)
+    assert.match(unsafe.measured, /only .* may be called|not available/)
+    assert.equal(json.report.verdicts.length, 3)
+  })
+})
+
 describe('a run records the files it produced', () => {
   function recordOf(ran) {
     return JSON.parse(readFileSync(join(ran.json.record.directory, 'run.json'), 'utf8'))
   }
+
+  test('algorithm_environment records a malformed override instead of raising', () => {
+    // No platform build is needed: the library is replaced with a double, and
+    // the point is that the record survives a bad environment value.
+    const python = process.env.IAX_PYTHON
+      ?? process.env.PYTHON
+      ?? (process.platform === 'win32' ? 'python' : 'python3')
+    const script = [
+      'import importlib.util, json, os, sys',
+      'spec = importlib.util.spec_from_file_location("bridge_under_test", sys.argv[1])',
+      'module = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(module)',
+      'class Catalog:',
+      '    catalog_version = 7',
+      '    algorithm_version = 8',
+      '    abi_version = 9',
+      '    def provider_names(self): return ["builtin", "user"]',
+      'module.library = lambda: Catalog()',
+      'os.environ["IAM_ALGORITHM_USER_IMPLEMENTATIONS"] = "{not json"',
+      'bad = module.algorithm_environment()',
+      'os.environ["IAM_ALGORITHM_USER_IMPLEMENTATIONS"] = \'{"geometry.boolean": "custom"}\'',
+      'good = module.algorithm_environment()',
+      'def broken(): raise RuntimeError("no library")',
+      'module.library = broken',
+      'missing = module.algorithm_environment()',
+      'print(json.dumps({"bad": bad, "good": good, "missing": missing}))',
+    ].join('\n')
+    const result = spawnSync(python, ['-c', script,
+      join(pluginRoot, 'algorithm-bridge', 'python', 'bridge.py')], { encoding: 'utf8' })
+    assert.equal(result.status, 0, result.stderr)
+    const parsed = JSON.parse(result.stdout)
+    assert.deepEqual(parsed.bad.user_implementations, {})
+    assert.match(parsed.bad.user_implementations_error, /JSON|Expecting|property/i)
+    assert.equal(parsed.bad.catalog, 7)
+    assert.equal(parsed.bad.algorithm, 8)
+    assert.equal(parsed.bad.abi, 9)
+    assert.deepEqual(parsed.good.user_implementations, { 'geometry.boolean': 'custom' })
+    assert.equal(parsed.good.user_implementations_error, undefined)
+    assert.equal(parsed.missing.catalog, null)
+    assert.match(parsed.missing.versions_error, /no library/)
+  })
+
+  test('a malformed user-implementation map is recorded, not fatal', {
+    skip: PLATFORM ? false : SKIP,
+  }, async () => {
+    // `record_run` is best effort: a bad override must not turn a program that
+    // already produced its answer into a failed tool call.
+    const workspace = mkdtemp('bridge-ws-')
+    const previous = process.env.IAM_ALGORITHM_USER_IMPLEMENTATIONS
+    process.env.IAM_ALGORITHM_USER_IMPLEMENTATIONS = '{not json'
+    try {
+      const ran = await call(mount({ workspace }), 'iam_program_run',
+        { workspace, code: 'print("ok")' })
+      assert.equal(ran.json.exit_code, 0)
+      const record = recordOf(ran)
+      assert.deepEqual(record.user_implementations, {})
+      assert.match(record.user_implementations_error, /JSON|Expecting|property/i)
+      for (const key of ['catalog', 'algorithm', 'abi', 'catalog_version']) {
+        assert.ok(key in record, `run.json is missing ${key}`)
+      }
+    }
+    finally {
+      if (previous === undefined) delete process.env.IAM_ALGORITHM_USER_IMPLEMENTATIONS
+      else process.env.IAM_ALGORITHM_USER_IMPLEMENTATIONS = previous
+    }
+  })
+
+  test('a run is appended to the run ledger', async () => {
+    const workspace = mkdtemp('bridge-ws-')
+    const ran = await call(mount({ workspace }), 'iam_program_run',
+      { workspace, code: 'print("ledger")' })
+    const index = join(workspace, '.iax', 'runs', 'index.jsonl')
+    assert.ok(existsSync(index), 'the ledger was not written')
+    const lines = readFileSync(index, 'utf8').trim().split('\n')
+    const entry = JSON.parse(lines.at(-1))
+    assert.equal(entry.id, ran.json.record.id)
+    assert.equal(entry.ok, true)
+    assert.match(entry.source_sha256, /^[0-9a-f]{64}$/)
+  })
 
   test('a written file is listed with its size, mtime and a matching hash', async () => {
     const workspace = mkdtemp('bridge-ws-')

@@ -82,7 +82,19 @@ function workflowAt(base, label, manifest, program = 'def run(**kwargs):\n    re
 
 /** A recorded run, the way iam_program_run leaves one. */
 function recordedRun(workspace, source, id = 'run-20261101-120000-forge1',
-  artifacts = [], ok = true, started = '20261101-120000') {
+  artifacts = [], ok = true, started = '20261101-120000',
+  result = {
+    value: 1, metrics: {}, artifacts: [], verdicts: [],
+    inputs: { input: { path: 'input', sha256: '0'.repeat(64) } },
+    parameters: { mode: 'default', steps: [] },
+    run: {
+      steps: {
+        requested: ['read', 'compute', 'summarize'],
+        executed: ['read', 'compute', 'summarize'],
+        skipped: [],
+      },
+    },
+  }) {
   const directory = join(workspace, '.iax', 'runs', id)
   mkdirSync(directory, { recursive: true })
   writeFileSync(join(directory, 'program.py'), source)
@@ -92,6 +104,9 @@ function recordedRun(workspace, source, id = 'run-20261101-120000-forge1',
     stdout_truncated: false, stderr_truncated: false, source_sha256: digest,
     artifacts,
   }))
+  // Freeze evaluates acceptance_checks against this; a recorded run that
+  // declares checks without a result cannot be frozen.
+  writeFileSync(join(directory, 'result.json'), JSON.stringify(result))
   return id
 }
 
@@ -488,6 +503,23 @@ describe('scaffold', () => {
       requested: ['summarize'], executed: ['summarize'], skipped: ['read', 'compute'],
     })
     assert.equal(summaryResult.facts.input_bytes, fullResult.facts.input_bytes)
+
+    // A result from another capability, version or input is not a prerequisite,
+    // even when its fields happen to have the same names.
+    const wrongCapability = { ...fullResult, capability: 'some-other-capability' }
+    writeFileSync(join(workspace, 'wrong-capability.json'), JSON.stringify(wrongCapability))
+    const refusedCapability = run('--steps', 'summarize', '--resume',
+      join(workspace, 'wrong-capability.json'), '--out', join(workspace, 'bad-capability.json'))
+    assert.equal(refusedCapability.status, 1)
+    assert.match(refusedCapability.stderr, /belongs to capability/)
+
+    const wrongInput = structuredClone(fullResult)
+    wrongInput.inputs.input.sha256 = '0'.repeat(64)
+    writeFileSync(join(workspace, 'wrong-input.json'), JSON.stringify(wrongInput))
+    const refusedInput = run('--steps', 'summarize', '--resume',
+      join(workspace, 'wrong-input.json'), '--out', join(workspace, 'bad-input.json'))
+    assert.equal(refusedInput.status, 1)
+    assert.match(refusedInput.stderr, /different input/)
   })
 
   test('a stage workflow takes its input names from its manifest', async () => {
@@ -596,6 +628,22 @@ describe('candidates', () => {
     const { value } = await call(mount({ workspace }), 'capability_candidates', { workspace })
     assert.deepEqual(value.candidates, [])
     assert.equal(value.scanned, 0)
+  })
+
+  test('the run ledger is reused and repaired when a directory is added', async () => {
+    const workspace = mkdtemp('forge-')
+    const tools = mount({ workspace })
+    recordedRun(workspace, 'print("first")\n', 'run-20261101-120000-ledger1')
+    const index = join(workspace, '.iax', 'runs', 'index.jsonl')
+    const first = await call(tools, 'capability_candidates', { workspace })
+    assert.equal(first.value.scanned, 1)
+    assert.ok(existsSync(index), 'the first scan did not write the ledger')
+    recordedRun(workspace, 'print("second")\n', 'run-20261101-130000-ledger2')
+    const second = await call(tools, 'capability_candidates', { workspace })
+    assert.equal(second.value.scanned, 2, 'a new run directory was not picked up')
+    const lines = readFileSync(index, 'utf8').trim().split('\n')
+    assert.equal(lines.length, 2, 'the ledger was not repaired')
+    assert.ok(lines.every((line) => JSON.parse(line).id.startsWith('run-')))
   })
 })
 
@@ -835,6 +883,40 @@ describe('freeze', () => {
     assert.equal(value.ok, false)
     assert.match(value.refused, /confirmed/)
     assert.equal(existsSync(join(workspace, '.iax', 'workflows', 'orebody-model')), false)
+  })
+
+  test('freeze refuses when an acceptance check does not pass', async () => {
+    const workspace = mkdtemp('forge-')
+    const run = recordedRun(workspace, 'def run(**kwargs):\n    return {}\n',
+      'run-20261101-120000-gate', [], true, '20261101-120000', { value: 0 })
+    await assert.rejects(
+      () => call(mount({ workspace }), 'capability_freeze', {
+        name: 'gate', run, workspace, confirmed: true,
+        manifest: contract({ acceptance_checks: [{ id: 'one', assert: 'result.value > 0' }] }),
+      }),
+      /acceptance checks failed: one/,
+    )
+    assert.equal(existsSync(join(workspace, '.iax', 'workflows', 'gate')), false,
+      'the freeze wrote a workflow even though acceptance failed')
+  })
+
+  test('freeze records the acceptance result it gated on', async () => {
+    const workspace = mkdtemp('forge-')
+    const run = recordedRun(workspace, 'def run(**kwargs):\n    return {}\n',
+      'run-20261101-120000-gate-ok', [], true, '20261101-120000', { value: 2 })
+    const { value } = await call(mount({ workspace }), 'capability_freeze', {
+      name: 'gate-ok', run, workspace, confirmed: true,
+      manifest: contract({ acceptance_checks: [{ id: 'one', assert: 'result.value > 0' }] }),
+    })
+    assert.equal(value.frozen, true)
+    const manifest = JSON.parse(readFileSync(
+      join(workspace, '.iax', 'workflows', 'gate-ok', 'manifest.json'), 'utf8'))
+    assert.equal(manifest.acceptance_evidence.passed, true)
+    assert.equal(manifest.acceptance_evidence.checks[0].id, 'one')
+    assert.match(manifest.acceptance_evidence.result.sha256, /^[0-9a-f]{64}$/)
+    const lock = JSON.parse(readFileSync(
+      join(workspace, '.iax', 'specs', 'gate-ok.lock.json'), 'utf8'))
+    assert.deepEqual(lock.acceptance, manifest.acceptance_evidence)
   })
 
   test('a contract that does not hold is refused BEFORE the bridge is called', async () => {
@@ -1204,7 +1286,7 @@ describe('audit', () => {
     await call(tools, 'capability_freeze', {
       name: 'orebody-model', run, manifest, confirmed: true, workspace,
     })
-    return { workspace, tools, source }
+    return { workspace, tools, source, run }
   }
 
   test('an empty workspace is an empty answer, not an error', async () => {
@@ -1271,6 +1353,19 @@ describe('audit', () => {
     const typed = await call(malformed.tools, 'capability_audit', { workspace: malformed.workspace })
     assert.ok(typed.value.findings.some((finding) => finding.id === 'audit.lock'
       && finding.severity === 'error'))
+  })
+
+  test('a schema hash that moved after the freeze is a warning', async () => {
+    const { workspace, tools } = await frozenCapability()
+    const lockPath = join(workspace, '.iax', 'specs', 'orebody-model.lock.json')
+    const lock = JSON.parse(readFileSync(lockPath, 'utf8'))
+    lock.schemas.result = '0000000000000000'
+    writeFileSync(lockPath, JSON.stringify(lock))
+    const { value } = await call(tools, 'capability_audit', { workspace })
+    const finding = value.findings.find((candidate) => candidate.id === 'audit.schemas')
+    assert.ok(finding, 'a changed schema hash was not audited')
+    assert.equal(finding.severity, 'warning')
+    assert.match(finding.message, /schema hash moved/i)
   })
 
   test('a program edited after its freeze is an error', async () => {
@@ -1418,6 +1513,49 @@ describe('audit', () => {
       && finding.severity === 'warning'))
     assert.ok(value.findings.some((finding) => finding.id === 'audit.manual'
       && finding.severity === 'warning'))
+  })
+
+  test('the acceptance result an audit reads is the one the freeze hashed', async () => {
+    const { workspace, tools, run } = await frozenCapability()
+    const resultPath = join(workspace, '.iax', 'runs', run, 'result.json')
+    let { value } = await call(tools, 'capability_audit', { workspace })
+    assert.equal(value.findings.filter((finding) => finding.id === 'audit.acceptance').length, 0)
+
+    const result = JSON.parse(readFileSync(resultPath, 'utf8'))
+    writeFileSync(resultPath, JSON.stringify({ ...result, tampered: true }))
+    ;({ value } = await call(tools, 'capability_audit', { workspace }))
+    assert.ok(value.findings.some((finding) => finding.id === 'audit.acceptance'
+      && finding.severity === 'error'
+      && /changed after the freeze/.test(finding.message)))
+  })
+
+  test('a lock and manifest that disagree about acceptance are an error', async () => {
+    const { workspace, tools } = await frozenCapability()
+    const lockPath = join(workspace, '.iax', 'specs', 'orebody-model.lock.json')
+    const lock = JSON.parse(readFileSync(lockPath, 'utf8'))
+    lock.acceptance = { ...lock.acceptance, passed: false }
+    writeFileSync(lockPath, JSON.stringify(lock))
+    const { value } = await call(tools, 'capability_audit', { workspace })
+    assert.ok(value.findings.some((finding) => finding.id === 'audit.acceptance'
+      && finding.severity === 'error'
+      && /different acceptance evidence/.test(finding.message)))
+  })
+
+  test('a freeze without acceptance evidence is a warning, not a pass', async () => {
+    const { workspace, tools } = await frozenCapability()
+    const manifestPath = join(workspace, '.iax', 'workflows', 'orebody-model', 'manifest.json')
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    delete manifest.acceptance_evidence
+    writeFileSync(manifestPath, JSON.stringify(manifest))
+    const lockPath = join(workspace, '.iax', 'specs', 'orebody-model.lock.json')
+    const lock = JSON.parse(readFileSync(lockPath, 'utf8'))
+    delete lock.acceptance
+    writeFileSync(lockPath, JSON.stringify(lock))
+
+    const { value } = await call(tools, 'capability_audit', { workspace })
+    assert.ok(value.findings.some((finding) => finding.id === 'audit.acceptance'
+      && finding.severity === 'warning'
+      && /cannot be re-verified/.test(finding.message)))
   })
 })
 

@@ -316,9 +316,11 @@ export function capabilityFreezeTool(
       'user-authored skill already owns that path). The target is frozen as a draft and marked ' +
       'active only after the lock and skill are written, so an interrupted freeze is never ' +
       'addressable. The manifest\'s step ids and prerequisite contract are validated ' +
-      'first, so a partial-run selection cannot be frozen into an ambiguous shape. It does NOT ' +
-      'execute the capability; execution is iam_workflow_run. confirmed must be true only after ' +
-      'the run and its acceptance rules were reviewed by the user.',
+      'first, so a partial-run selection cannot be frozen into an ambiguous shape. When the ' +
+      'manifest declares acceptance_checks, they are evaluated against the recorded result and ' +
+      'freezing is refused unless every one passes; the result and its hash are recorded in the ' +
+      'manifest and lock. It does NOT execute the capability; execution is iam_workflow_run. ' +
+      'confirmed must be true only after the run and its acceptance rules were reviewed by the user.',
     parameters: {
       type: 'object',
       properties: {
@@ -340,6 +342,11 @@ export function capabilityFreezeTool(
           description: 'The manifest object, or a manifest.json path inside the workspace.',
         },
         confirmed: { type: 'boolean', description: 'True only after review; false is refused.' },
+        result: {
+          type: 'string',
+          description: 'A result.json inside the workspace whose acceptance_checks all pass. ' +
+            'Defaults to result.json in the recorded run directory.',
+        },
         workspace: { type: 'string', description: WORKSPACE_DESCRIPTION },
       },
       required: ['name', 'run', 'manifest', 'confirmed'],
@@ -369,6 +376,8 @@ export function capabilityFreezeTool(
         '--workspace', workspace,
       ]
       if (record.confirmed === true) arguments_.push('--confirmed')
+      const result = optionalString(args, 'result')
+      if (result !== undefined) arguments_.push('--result', result)
       const outcome = await callCapability('freeze', arguments_, {
         ...config,
         signal: exec.signal,

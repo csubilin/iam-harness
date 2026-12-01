@@ -50,7 +50,9 @@ schema，而模型是在一个看不全的清单里按名字挑。检索（searc
 用户算法放在 `<工作区>/.iax/algorithms/<目录>/`，包含 `algorithm.py` 和 `manifest.json`。
 清单至少声明 `id`、`operation`、`title`、`inputs`、`result_schema`；程序提供
 `WorkflowError` 异常类和 `run(**kwargs)`。检索同时返回内置与工作区算法，并标出来源；
-工作区算法通过 `iam_algorithm_run` 执行，不能覆盖内置 id。
+工作区算法通过 `iam_algorithm_run` 执行，不能覆盖内置 id。单个 manifest 坏了
+不会让整个目录不可用：合法算法照常检索/执行，坏文件与重复 id 在结果的
+`workspace_errors` 里点名。
 
 内置算法的首选 Python 调用方式由 `call_kind` 指定：`call_kind: direct` 时导入
 `python_direct` 指定的函数，例如 `iam_algorithms.geometry.point_distance` 或
@@ -282,7 +284,8 @@ const cwd = await ctx.workingDirectory.ensure(exec.agent, exec.signal)
    `<工作区>/.iax/runs/<id>/`。不这么做，程序文本只活在对话记录里，「固化」就等于
    「再要一次」。留痕是**尽力而为**的：写不进去时结果里是 `recorded: false` 加原因，
    运行本身照常返回——实测受沙箱限制的会话写不进 `.iax/runs` 下**新建的**目录，
-   而冻结需要一次留痕成功的运行。
+   而冻结需要一次留痕成功的运行。`run.json` 写好后还会向
+   `<工作区>/.iax/runs/index.jsonl` 追加一行摘要，供候选发现避免全量解析。
 2. **冻结**：`iam_workflow_freeze` 把一次成功留痕的运行 + 一份 manifest 写成
    `.iax/workflows/<名>/`。源码取自**实际跑过的那次运行**，不是调用方现在给的文本。
    `confirmed: true` 表示运行结果与验收规则已确认。`inputs` / `steps` / `acceptance` 缺一样就拒绝——一份由程序填出来的 manifest
@@ -293,6 +296,18 @@ const cwd = await ctx.workingDirectory.ensure(exec.agent, exec.signal)
    `acceptance_checks` 曾经能冻结成功，而那条断言从未存在——"验收通过"于是成了一句没人测过的话。
    `specs.*.default` 是相对流程目录的文件；bridge 只写 `workflow.py` 与
    `manifest.json`，`capability_freeze` 会把这些默认规范一起搬进冻结目录。
+   **带 `acceptance_checks` 的 manifest 必须附一份结果才能冻结。** bridge 在写任何
+   文件之前，用与运行时相同的受限求值器执行每条断言；任一失败即拒绝并点名 check id。
+   结果默认取 `result.json`（先看运行目录，再看这次 run 记录里最新的
+   `result.json` 产物），也可以用 `--result` 指定；结果须在 workspace 内，若声明了
+   `capability` / `version` 还须与本次冻结一致。通过后，冻结的 manifest 写下
+   `acceptance_evidence: {result: {path, sha256}, passed, checks}`，lock 同字段记录
+   同一份证据——验收不是一句「已确认」，而是可复核的结果与哈希。
+   同名替换时，整个能力目录（含规范默认文件）与旧 lock 一起归档到
+   `versions/<旧版本>/`；一个停在 draft、源码哈希与版本都相同的失败冻结可以在
+   原版本重试，不必为了补写 lock 而升版本。冻结全程持有
+   `<工作区>/.iax/locks/workspace.lock`；forge 持有它时以 `--lock-held` 调用
+   bridge，两者不会互相等待。
 
 **草稿列得出来，跑不起来。** manifest 可以带 `status: "draft" | "active"`：
 `iam_workflow_list` 每项返回 `status`，draft 排在 active 之后；`iam_workflow_run`
@@ -302,10 +317,36 @@ freeze 本身**保留**调用方给的状态：直接冻结一份 draft manifest
 `CapabilityForge` 的 `capability_freeze` 先以 draft 交给 bridge，锁写好后最后写
 active。状态不由冻结层替调用方猜。
 
+### 发布包的完整性检查与隔离
+
+发布出的 `python/bridge.py` 旁若存在 `publish.json`，原生运行端会以
+`workflow-run --verify-package --isolate --trusted-package` 调用：
+
+- `--verify-package` 按回执核对每个能力的 `manifestSha256` / `entrySha256`，
+  并拒绝回执未列出的目录；这是完整性记录，不是签名，能发现损坏或发布后改动，
+  不能阻止同时改写两侧的人。声明了 `acceptance_checks` 的流程还要求 manifest 的
+  `acceptance_evidence` 通过，且与 `publish.json` 的 `workflows[].acceptanceEvidence`
+  完全相同；随包的 `lock.json` 若存在，其 `acceptance` 也必须一致。结果文件不随包
+  发布，所以这里复核的是证据链，不是结果字节。
+- `--isolate` 让 `--directory` 找到的能力也进子进程，而不是在 bridge 进程内 `import`。
+- `--trusted-package` 与 `--verify-package` 绑定：已校验的包允许没有
+  `programRunner` 的子进程（进程隔离，不是文件系统沙箱）；两者缺一即拒绝。
+
+运行前还会按 manifest 的 `requires_catalog` 与当前目录版本比较：当前版本更低时
+拒绝并点名版本，而不是让一个需要新算法的能力在旧构建上碰运气。
+
+### 验收断言在运行时执行
+
+`iam_workflow_run` 拿到成功的 `report` 后，会执行 manifest 里的
+`acceptance_checks`，把每条 verdict 追加到 `report.verdicts`，并在结果顶部给出
+`acceptance: {passed, checks}`。表达式是受限方言：只允许字面量、比较、集合、
+推导式、属性/下标读取，以及 `all/any/len/sorted/set/sum/min/max/abs/bool/int/float/str/isinstance`
+这些名字；属性调用、导入和 `__` 名字被拒绝。检查失败是 verdict，不是工具错误——
+工作流已经跑完，失败的是验收。同一条断言也是冻结的门控：见上面第 2 步。
+
 ## 推不出来的参数：问，不要猜
 
 这是这一层最容易被做错的地方，所以工具说明里写死了。
-
 平台记的是**字段名与值类型**，不记「这些数是什么意思」。参考模型里每一个字段声明的单位
 都是 `1`、描述为空——包括 CU。所以「哪一列是品位」「它的数是比例还是百分数」**推不出来**，
 而没有一样能猜对：把百分数列按比例读，金属量高一百倍，而表看上去毫无异样。

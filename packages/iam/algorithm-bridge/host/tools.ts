@@ -637,7 +637,9 @@ export function workflowFreezeTool(config: BridgePluginConfig, probe?: Workspace
       'the program. The source is taken from a RECORDED RUN (its id is in the result of ' +
       'iam_program_run) so that what is frozen is the program that actually ran. ' +
       'The manifest is required and is not filled in for you: a workflow has to state what it ' +
-      'requires, what it does and what would count as it having gone wrong.',
+      'requires, what it does and what would count as it having gone wrong. When the manifest ' +
+      'declares acceptance_checks, they are evaluated against the recorded result and freezing ' +
+      'is refused unless all pass; the result and its hash are recorded in the frozen manifest.',
     parameters: {
       type: 'object',
       properties: {
@@ -659,6 +661,11 @@ export function workflowFreezeTool(config: BridgePluginConfig, probe?: Workspace
             'Semantic version to freeze as (e.g. 1.1.0). Defaults to manifest.version. A version ' +
             'strictly higher than the one already frozen under this name is allowed to replace it; ' +
             'the previous workflow.py and manifest.json are kept under versions/<old>/.',
+        },
+        result: {
+          type: 'string',
+          description: 'A result.json inside the workspace whose acceptance_checks all pass. ' +
+            'Defaults to result.json in the recorded run directory.',
         },
         confirmed: { type: 'boolean', description: 'True only after the run output and acceptance rules were reviewed and accepted.' },
         workspace: { type: 'string', description: WORKSPACE_DESCRIPTION },
@@ -683,6 +690,8 @@ export function workflowFreezeTool(config: BridgePluginConfig, probe?: Workspace
       ]
       const version = optionalString(args, 'version')
       if (version !== undefined) arguments_.push('--version', version)
+      const result = optionalString(args, 'result')
+      if (result !== undefined) arguments_.push('--result', result)
       workspaceArgument(arguments_, await workspaceOf(args, config, probe, exec))
       return fromBridge(await callBridge('workflow-freeze', arguments_, { ...config, signal: exec.signal }), 'Freezing the workflow')
     },

@@ -58,6 +58,8 @@ Optional
   --python <dir>            A portable Python install to bundle (python.exe, bin/python.exe or bin/python3).
                             Default IAX_APP_PYTHON_DIR or IAM_BRIDGE_PYTHON.
   --workflows <a,b>         Names to publish, in ribbon order. All active workflows otherwise.
+  --functions <a,b>         App functions to add (import-document, render-document).
+                            They run bundled native tools and need no model or Harness.
   --native-dir <dir>        Native build output. Default IAM_NATIVE_DIR or ../IAX/build/exe/<platform>.
   --bridge <file>           Default IAM_BRIDGE_SCRIPT or packages/iam/algorithm-bridge/python/bridge.py.
   --algorithms <dir>        Directory holding iam_algorithms/. Default IAM_PYTHON_PACKAGE_DIR,
@@ -113,6 +115,7 @@ function main(argv: readonly string[], environment: NodeJS.ProcessEnv): void {
   }
   const sources = resolvePublishSources(environment, configured)
   const workflows = values.get('workflows')
+  const functions = values.get('functions')
   const title = values.get('title')
   const tabLabel = values.get('tab')
   const groupLabel = values.get('group')
@@ -122,6 +125,7 @@ function main(argv: readonly string[], environment: NodeJS.ProcessEnv): void {
     workflowsRoot: resolve(workspace, '.iax', 'workflows'),
     outputDirectory: output,
     ...(workflows === undefined ? {} : { workflowNames: workflows.split(',').map(name => name.trim()).filter(Boolean) }),
+    ...(functions === undefined ? {} : { functions: functions.split(',').map(name => name.trim()).filter(Boolean) }),
     ...(title === undefined ? {} : { title }),
     ...(tabLabel === undefined ? {} : { tabLabel }),
     ...(groupLabel === undefined ? {} : { groupLabel }),
@@ -131,6 +135,7 @@ function main(argv: readonly string[], environment: NodeJS.ProcessEnv): void {
   console.log(`dsh app publish: ${result.outputDirectory}`)
   console.log(`  executable: ${baseExecutableName(base)}`)
   console.log(`  workflows: ${result.workflows.map(workflow => workflow.name).join(', ')}`)
+  if (result.functions !== undefined) console.log(`  functions: ${result.functions.join(', ')}`)
   console.log(`  config: ${result.configPath}`)
   if (result.zipPath !== undefined) console.log(`  zip: ${result.zipPath}`)
 }

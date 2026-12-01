@@ -1,0 +1,31 @@
+{
+  "name": "import-document",
+  "title": "导入图纸或矿山数据",
+  "answers": "把一张 .dwg/.dxf 图纸或 .dmf/.dmg/.dmb 矿山数据转换成平台自己的 .iamp/.iam/.iamh 文档，并报告转换计数。",
+  "inputs": {
+    "required": [
+      {
+        "name": "source",
+        "kind": "path",
+        "means": "要导入的文件：.dwg/.dxf（图纸）或 .dmb/.dmf/.dmg（矿山数据）。相对路径按 APP 的 workspace 目录解析。",
+        "refused_when": "文件不存在、后缀不认识，或导入器拒绝该文件。"
+      }
+    ],
+    "optional": [
+      {
+        "name": "out",
+        "kind": "path",
+        "means": "产物路径。省略时写在源文件旁：图纸→.iamp，.dmb→.iamh，.dmf/.dmg→.iam（part=mining）或 .iamp（part=drawing）。",
+        "why_not_inferred": "省略时产物名由源文件的后缀决定，不必填。"
+      },
+      {
+        "name": "part",
+        "kind": "enum",
+        "choices": ["mining", "drawing"],
+        "suggested": "mining",
+        "means": "只对 .dmf/.dmg 有意义：写矿山（.iam）还是图纸（.iamp）。",
+        "why_not_inferred": "一份 .dmf 里两半内容都有，这次要哪一半只有使用者知道；省略按 mining。"
+      }
+    ]
+  }
+}

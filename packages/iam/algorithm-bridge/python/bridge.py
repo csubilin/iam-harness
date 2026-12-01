@@ -20,6 +20,8 @@ tools' exit codes are what keeps them apart.
 from __future__ import annotations
 
 import argparse
+import ast
+import contextlib
 import ctypes
 import difflib
 import hashlib
@@ -251,60 +253,206 @@ def library():
     return iam_algorithms.Library()
 
 
+LOCK_TIMEOUT_SECONDS = 60.0
+LOCK_STALE_SECONDS = 3600.0
+
+
+def _lock_started(lock):
+    """When the lock was taken, for stale detection; None when unreadable."""
+    try:
+        owner = json.loads((lock / "owner.json").read_text(encoding="utf-8"))
+        started = owner.get("started") if isinstance(owner, dict) else None
+        if isinstance(started, (int, float)):
+            return float(started)
+    except (OSError, ValueError):
+        pass
+    try:
+        return lock.stat().st_mtime
+    except OSError:
+        return None
+
+
+@contextlib.contextmanager
+def workspace_lock(workspace, purpose, timeout=LOCK_TIMEOUT_SECONDS):
+    """One capability transaction at a time in a workspace.
+
+    The lock is a directory created with `mkdir`, which is atomic on the same
+    filesystem for both Python and the publisher's Node process.  The owner file
+    is diagnostic: a live owner is never asked to leave, and a lock older than
+    `LOCK_STALE_SECONDS` is assumed to belong to a process that died.  The
+    timeout is short because freeze is a small write and publish is a copy;
+    waiting forever would hide the conflict.
+    """
+    root = Path(workspace).resolve()
+    locks = (root / ".iax" / "locks").resolve()
+    if not locks.is_relative_to(root):
+        raise RuntimeError("the lock directory escapes the workspace")
+    try:
+        locks.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise RuntimeError("could not create the workspace lock directory: %s" % error) from error
+    lock = locks / "workspace.lock"
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            lock.mkdir()
+            break
+        except FileExistsError:
+            started = _lock_started(lock)
+            if started is not None and time.time() - started > LOCK_STALE_SECONDS:
+                shutil.rmtree(lock, ignore_errors=True)
+                continue
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "another capability operation is running in this workspace (lock: %s); "
+                    "wait for it or remove the lock if no other session is active" % lock)
+            time.sleep(0.1)
+        except OSError as error:
+            raise RuntimeError("could not take the workspace lock: %s" % error) from error
+    try:
+        try:
+            (lock / "owner.json").write_text(json.dumps({
+                "pid": os.getpid(), "purpose": purpose, "started": time.time(),
+            }), encoding="utf-8")
+        except OSError:
+            pass
+        yield
+    finally:
+        shutil.rmtree(lock, ignore_errors=True)
+
+
 def algorithm_environment():
-    """The catalog version and the provider libraries this process loaded.
+    """The catalog version, ABI and provider libraries this process loaded.
 
     Read from the library rather than from the environment, because the
     environment says what was asked for and the library says what was there: a
     path that did not load is the difference between a result that is
     reproducible elsewhere and one that is not.
+
+    A MALFORMED OVERRIDE IS RECORDED, NOT RAISED.  `record_run` treats its own
+    failures as a note beside a finished run; an invalid
+    `IAM_ALGORITHM_USER_IMPLEMENTATIONS` must not turn a successful program into
+    a failed tool call.  The three version fields are the ones the result and
+    lock are audited against; `catalog_version` stays for the older readers.
     """
     try:
         catalog = library()
-    except Exception:                     # noqa: BLE001 - a record is not worth failing a run
-        return {}
-    names = list(catalog.provider_names())
-    selected = os.environ.get("IAM_ALGORITHM_USER_IMPLEMENTATIONS", "{}")
-    return {"catalog_version": getattr(catalog, "catalog_version", None),
-            "providers": names, "user_implementations": json.loads(selected)}
+    except Exception as error:           # noqa: BLE001 - a record is not worth failing a run
+        return {"catalog": None, "algorithm": None, "abi": None,
+                "catalog_version": None, "providers": [],
+                "user_implementations": {}, "versions_error": str(error)}
+
+    versions = {
+        "catalog": getattr(catalog, "catalog_version", None),
+        "algorithm": getattr(catalog, "algorithm_version", None),
+        "abi": getattr(catalog, "abi_version", None),
+    }
+    versions["catalog_version"] = versions["catalog"]
+
+    providers_error = None
+    try:
+        providers = list(catalog.provider_names())
+    except Exception as error:           # noqa: BLE001 - the versions still matter
+        providers = []
+        providers_error = str(error)
+
+    selected_error = None
+    raw = os.environ.get("IAM_ALGORITHM_USER_IMPLEMENTATIONS", "")
+    if not raw.strip():
+        selected = {}
+    else:
+        try:
+            selected = json.loads(raw)
+        except ValueError as error:
+            selected = {}
+            selected_error = str(error)
+        else:
+            if not isinstance(selected, dict):
+                selected_error = ("IAM_ALGORITHM_USER_IMPLEMENTATIONS must be a JSON object")
+                selected = {}
+
+    result = {**versions, "providers": providers, "user_implementations": selected}
+    if providers_error is not None:
+        result["providers_error"] = providers_error
+    if selected_error is not None:
+        result["user_implementations_error"] = selected_error
+    return result
 
 
 def workspace_algorithms(workspace):
-    """A user algorithm is a manifest and algorithm.py under the chosen workspace."""
+    """The valid user algorithms and the entries that could not be read.
+
+    ONE BAD MANIFEST IS NOT THE WHOLE DIRECTORY.  A user algorithm is data the
+    user edits; a typo in one `manifest.json` must not make every other
+    workspace algorithm undiscoverable.  The invalid entries travel beside the
+    valid ones so the caller can name the file that needs attention.
+    """
     if not workspace:
-        return []
+        return [], []
     root = Path(workspace).resolve()
     directory = (root / ".iax" / "algorithms").resolve()
     if not directory.is_relative_to(root):
         raise RuntimeError("the algorithm directory escapes the workspace")
-    found = []
+    found, errors = [], []
     for path in sorted(directory.glob("*/manifest.json")):
-        folder = path.parent.resolve()
-        code = folder / "algorithm.py"
-        if (not folder.is_relative_to(directory) or not path.resolve().is_relative_to(folder)
-                or not code.is_file() or not code.resolve().is_relative_to(folder)):
+        try:
+            folder = path.parent.resolve()
+            code = folder / "algorithm.py"
+            if (not folder.is_relative_to(directory) or not path.resolve().is_relative_to(folder)
+                    or not code.is_file() or not code.resolve().is_relative_to(folder)):
+                errors.append({"path": str(path), "error": "no local algorithm.py"})
+                continue
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict):
+                raise RuntimeError("manifest is not a JSON object")
+            identifier = manifest.get("id")
+            if not isinstance(identifier, str) or not re.fullmatch(r"[\w][\w.-]{0,119}", identifier):
+                raise RuntimeError("invalid user algorithm id")
+            if not isinstance(manifest.get("operation"), str) or not manifest["operation"]:
+                raise RuntimeError("user algorithm %s needs an operation" % identifier)
+            if not isinstance(manifest.get("title"), str) or not manifest["title"]:
+                raise RuntimeError("user algorithm %s needs a title" % identifier)
+            if not isinstance(manifest.get("inputs"), list) or any(
+                    not isinstance(item, dict) or not isinstance(item.get("name"), str)
+                    for item in manifest["inputs"]):
+                raise RuntimeError("user algorithm %s needs named inputs" % identifier)
+            if not isinstance(manifest.get("result_schema"), dict):
+                raise RuntimeError("user algorithm %s needs a JSON result_schema" % identifier)
+            found.append({**manifest, "id": identifier, "backend": "workspace",
+                          "provenance": "workspace", "directory": str(folder), "entry": "algorithm.py",
+                          "source_sha256": hashlib.sha256(code.read_bytes()).hexdigest()})
+        except (OSError, ValueError, RuntimeError) as error:
+            errors.append({"path": str(path), "error": str(error)})
+    seen = set()
+    valid = []
+    for entry in found:
+        if entry["id"] in seen:
+            errors.append({"path": entry["directory"],
+                           "error": "duplicate user algorithm id %r" % entry["id"]})
             continue
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-        identifier = manifest.get("id")
-        if not isinstance(identifier, str) or not re.fullmatch(r"[\w][\w.-]{0,119}", identifier):
-            raise RuntimeError("invalid user algorithm id in %s" % path)
-        if not isinstance(manifest.get("operation"), str) or not manifest["operation"]:
-            raise RuntimeError("user algorithm %s needs an operation" % identifier)
-        if not isinstance(manifest.get("title"), str) or not manifest["title"]:
-            raise RuntimeError("user algorithm %s needs a title" % identifier)
-        if not isinstance(manifest.get("inputs"), list) or any(
-                not isinstance(item, dict) or not isinstance(item.get("name"), str)
-                for item in manifest["inputs"]):
-            raise RuntimeError("user algorithm %s needs named inputs" % identifier)
-        if not isinstance(manifest.get("result_schema"), dict):
-            raise RuntimeError("user algorithm %s needs a JSON result_schema" % identifier)
-        found.append({**manifest, "id": identifier, "backend": "workspace",
-                      "provenance": "workspace", "directory": str(folder), "entry": "algorithm.py",
-                      "source_sha256": hashlib.sha256(code.read_bytes()).hexdigest()})
-    ids = [entry["id"] for entry in found]
-    if len(ids) != len(set(ids)):
-        raise RuntimeError("duplicate user algorithm ids in the workspace")
-    return found
+        seen.add(entry["id"])
+        valid.append(entry)
+    return valid, errors
+
+
+def _remove_builtin_collisions(native, entries, errors):
+    """A user algorithm may not shadow a built-in id; drop it with a reason.
+
+    The built-in wins because its id is what existing programs address.  The
+    collision is reported beside the remaining workspace algorithms instead of
+    failing the whole search, describe or run.
+    """
+    collisions = native._by_id.keys() & {entry["id"] for entry in entries}
+    if not collisions:
+        return entries
+    kept = []
+    for entry in entries:
+        if entry["id"] in collisions:
+            errors.append({"path": entry.get("directory"),
+                           "error": "id collides with built-in %r" % entry["id"]})
+        else:
+            kept.append(entry)
+    return kept
 
 
 # How long a search result's one-line brief may be, in characters.
@@ -418,14 +566,15 @@ def verb_search(options):
     catalog: one row per family, which is the cheap way to ask what exists.
     """
     native = library()
-    user_entries = workspace_algorithms(options.workspace)
-    duplicates = native._by_id.keys() & {entry["id"] for entry in user_entries}
-    if duplicates:
-        raise RuntimeError("user algorithm ids collide with built-ins: %s" % ", ".join(sorted(duplicates)))
+    user_entries, user_errors = workspace_algorithms(options.workspace)
+    user_entries = _remove_builtin_collisions(native, user_entries, user_errors)
     query = options.query or ""
     operation = (options.operation or "").strip()
     if not query and not operation:
-        return _operation_index(native, user_entries, options)
+        index = _operation_index(native, user_entries, options)
+        if user_errors:
+            index["workspace_errors"] = user_errors
+        return index
     entries = native.discover(query or None, options.backend)
     if operation and operation != WHOLE_CATALOG:
         entries = [entry for entry in entries
@@ -478,22 +627,25 @@ def verb_search(options):
     if operation and operation != WHOLE_CATALOG and not entries and not query:
         result["hint"] = ("No operation family by that name; omit operation to get "
                           "the family index.")
+    if user_errors:
+        result["workspace_errors"] = user_errors
     return result
 
 
 def verb_describe(options):
     """One entry's full contract: what it takes, what it refuses, what it costs."""
     catalog = library()
-    users = workspace_algorithms(options.workspace)
-    duplicates = catalog._by_id.keys() & {candidate["id"] for candidate in users}
-    if duplicates:
-        raise RuntimeError("user algorithm ids collide with built-ins: %s" % ", ".join(sorted(duplicates)))
+    users, user_errors = workspace_algorithms(options.workspace)
+    users = _remove_builtin_collisions(catalog, users, user_errors)
     entry = catalog._by_id.get(options.id)
     if entry is None:
         matches = [candidate for candidate in users if candidate["id"] == options.id]
         if matches:
-            return {"entry": matches[0], "result_schema": matches[0]["result_schema"],
-                    "execution": "iam_algorithm_run", "provenance": "workspace"}
+            result = {"entry": matches[0], "result_schema": matches[0]["result_schema"],
+                      "execution": "iam_algorithm_run", "provenance": "workspace"}
+            if user_errors:
+                result["workspace_errors"] = user_errors
+            return result
         close = [candidate["id"] for candidate in catalog.discover(options.id)][:8]
         raise RuntimeError("no algorithm with id %r; the catalog has %d entries%s"
                            % (options.id, catalog.algorithm_count,
@@ -501,10 +653,13 @@ def verb_describe(options):
     # The result schema travels with the entry and is what a caller has to
     # program against, so it is returned inline rather than named: a name would
     # be a second lookup for something already in hand.
-    return {"entry": entry, "result_schema": catalog.result_schema(options.id),
-            "catalog_version": catalog.catalog_version,
-            "algorithm_version": catalog.algorithm_version,
-            "abi_version": catalog.abi_version}
+    result = {"entry": entry, "result_schema": catalog.result_schema(options.id),
+              "catalog_version": catalog.catalog_version,
+              "algorithm_version": catalog.algorithm_version,
+              "abi_version": catalog.abi_version}
+    if user_errors:
+        result["workspace_errors"] = user_errors
+    return result
 
 
 def _stated(value):
@@ -570,15 +725,17 @@ def input_questions(declarations, missing):
 
 
 def verb_algorithm_run(options):
-    entries = {entry["id"]: entry for entry in workspace_algorithms(options.workspace)}
-    duplicates = library()._by_id.keys() & entries.keys()
-    if duplicates:
-        raise RuntimeError("user algorithm ids collide with built-ins: %s" % ", ".join(sorted(duplicates)))
+    found, user_errors = workspace_algorithms(options.workspace)
+    found = _remove_builtin_collisions(library(), found, user_errors)
+    entries = {entry["id"]: entry for entry in found}
     entry = entries.get(options.id)
     if entry is None:
-        return {"ok": False, "algorithm": options.id,
-                "refused": "no workspace algorithm with this id; available: %s"
-                           % (", ".join(sorted(entries)) or "none")}
+        result = {"ok": False, "algorithm": options.id,
+                  "refused": "no workspace algorithm with this id; available: %s"
+                             % (", ".join(sorted(entries)) or "none")}
+        if user_errors:
+            result["workspace_errors"] = user_errors
+        return result
     supplied = json.loads(options.arguments) if options.arguments else {}
     if not isinstance(supplied, dict):
         raise RuntimeError("algorithm arguments must be a JSON object")
@@ -796,7 +953,7 @@ def child_environment(workspace=None):
     return environment
 
 
-def program_command(path, arguments):
+def program_command(path, arguments, allow_unsandboxed=False):
     """Require an external sandbox adapter unless a deployment opts into host execution."""
     command = [sys.executable, "-X", "utf8", str(path)] + list(arguments)
     encoded = os.environ.get("IAX_PROGRAM_RUNNER_JSON")
@@ -806,6 +963,11 @@ def program_command(path, arguments):
                 isinstance(item, str) and item for item in runner):
             raise RuntimeError("IAX_PROGRAM_RUNNER_JSON must be a non-empty string array")
         return runner + command
+    if allow_unsandboxed:
+        # A hash-verified published package: the workflow is trusted content,
+        # and the native host already owns the bridge's process tree.  This is
+        # process isolation, not the filesystem sandbox a programRunner gives.
+        return command
     if os.environ.get("IAX_ALLOW_UNSAFE_PROGRAMS") == "1":
         return command
     raise RuntimeError("user code requires a configured programRunner sandbox; "
@@ -903,7 +1065,7 @@ def discard_program(path):
     return None
 
 
-def run_program(source, timeout, arguments=(), workspace=None):
+def run_program(source, timeout, arguments=(), workspace=None, allow_unsandboxed=False):
     """Run one Python program in a child process and return what it produced."""
     if not math.isfinite(timeout) or timeout <= 0 or timeout > 3600:
         raise RuntimeError("program timeout must be between 0 and 3600 seconds")
@@ -912,7 +1074,7 @@ def run_program(source, timeout, arguments=(), workspace=None):
     environment = child_environment(workspace)
     path = write_program(source)
     try:
-        command = program_command(path, arguments)
+        command = program_command(path, arguments, allow_unsandboxed=allow_unsandboxed)
         global ACTIVE_CHILD
         process = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1123,12 +1285,13 @@ def record_run(workspace, source, outcome, artifacts=None, artifacts_truncated=F
     try:
         runs.mkdir(parents=True, exist_ok=True)
         directory = Path(tempfile.mkdtemp(prefix="run-%s-" % stamp, dir=runs))
+        source_sha256 = hashlib.sha256(source.encode("utf-8")).hexdigest()
         (directory / "program.py").write_text(source, encoding="utf-8")
         (directory / "run.json").write_text(json.dumps({
             "started": stamp, "exit_code": outcome["exit_code"], "ok": outcome["ok"],
             "timeout": outcome["timeout"], "stdout_truncated": outcome["stdout_truncated"],
             "stderr_truncated": outcome["stderr_truncated"],
-            "source_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+            "source_sha256": source_sha256,
             "platform_root": str(ROOT), "python": sys.version.split()[0],
             "sandboxed": bool(os.environ.get("IAX_PROGRAM_RUNNER_JSON")),
             # Always present, and always a list: "the run produced nothing" is
@@ -1145,6 +1308,20 @@ def record_run(workspace, source, outcome, artifacts=None, artifacts_truncated=F
             # the difference has no explanation anywhere in the record.
             **algorithm_environment(),
         }, ensure_ascii=False, indent=2), encoding="utf-8")
+        # A LEDGER BESIDE THE DIRECTORIES, NOT A REPLACEMENT FOR THEM.  Candidate
+        # discovery reads this line instead of parsing every run.json; a missing
+        # line is repaired by the forge's scan, and a failure to append must not
+        # turn this run into a failed call.
+        try:
+            with (runs / "index.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({
+                    "id": directory.name, "started": stamp, "ok": outcome["ok"],
+                    "timeout": outcome["timeout"], "source_sha256": source_sha256,
+                    "artifacts": list(artifacts or []),
+                    "artifacts_truncated": bool(artifacts_truncated),
+                }, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
     except OSError as error:
         return {"recorded": False, "reason": str(error)}
     return {"recorded": True, "directory": str(directory), "id": directory.name}
@@ -1403,39 +1580,99 @@ def frozen_version(folder):
 
 
 def archive_previous(target, version):
-    """Copy the current workflow aside before a same-name freeze replaces it.
+    """Copy the whole current capability aside before a same-name freeze.
 
-    A COPY RATHER THAN A MOVE: the top-level pair keeps serving
+    A COPY RATHER THAN A MOVE: the top-level files keep serving
     `iam_workflow_run` until the replacement is written, so a failure between
-    the two steps leaves a runnable workflow rather than none.  The archive is a
-    history entry, so an existing one is never overwritten: if it is byte-for-
-    byte what is about to be copied the operation is a retry and may continue,
-    and if it differs somebody's history is at stake and it is refused.
+    the two steps leaves a runnable workflow rather than none.  EVERYTHING
+    except `versions/` travels -- a spec default the freeze copied into the
+    directory is part of the version being replaced, not a local extra.
+
+    The archive is a history entry, so an existing one is never overwritten: if
+    it is byte-for-byte what is about to be copied the operation is a retry and
+    may continue, and if it differs somebody's history is at stake and it is
+    refused.
     """
-    names = ("workflow.py", "manifest.json")
     archive = target / "versions" / version
+    entries = sorted((entry for entry in target.iterdir() if entry.name != "versions"),
+                     key=lambda entry: entry.name)
+    if not any(entry.name == "workflow.py" and entry.is_file() for entry in entries):
+        raise RuntimeError("%s is not a complete workflow (no workflow.py); refusing to replace it"
+                           % target)
+    if not any(entry.name == "manifest.json" and entry.is_file() for entry in entries):
+        raise RuntimeError("%s is not a complete workflow (no manifest.json); refusing to replace it"
+                           % target)
     if archive.exists():
         try:
-            identical = all((archive / name).is_file()
-                            and (target / name).read_bytes() == (archive / name).read_bytes()
-                            for name in names)
+            identical = _same_tree(target, archive, skip={"versions"})
         except OSError:
             identical = False
         if not identical:
             raise RuntimeError("%s already holds a different copy of version %s; refusing to "
                                "overwrite a history entry" % (archive, version))
-        return
-    for name in names:
-        if not (target / name).is_file():
-            raise RuntimeError("%s is not a complete workflow (no %s); refusing to replace it"
-                               % (target, name))
+        return archive
     try:
         archive.mkdir(parents=True)
-        for name in names:
-            shutil.copy2(target / name, archive / name)
+        for entry in entries:
+            _copy_entry(entry, archive / entry.name)
     except OSError as error:
         raise RuntimeError("could not archive %s as version %s: %s"
                            % (target, version, error)) from error
+    return archive
+
+
+def _same_tree(left, right, skip=()):
+    """Whether two directories hold the same files and directories."""
+    if left.is_symlink() or right.is_symlink():
+        return False
+    left_entries = {entry.name: entry for entry in left.iterdir()
+                    if entry.name not in skip}
+    right_entries = {entry.name: entry for entry in right.iterdir()
+                     if entry.name not in skip}
+    if left_entries.keys() != right_entries.keys():
+        return False
+    for name, left_entry in left_entries.items():
+        right_entry = right_entries[name]
+        if left_entry.is_symlink() or right_entry.is_symlink():
+            return False
+        if left_entry.is_file() and right_entry.is_file():
+            if left_entry.read_bytes() != right_entry.read_bytes():
+                return False
+        elif left_entry.is_dir() and right_entry.is_dir():
+            if not _same_tree(left_entry, right_entry):
+                return False
+        else:
+            return False
+    return True
+
+
+def _copy_entry(source, destination):
+    """Copy one archive entry; a symlink is not part of a frozen capability."""
+    if source.is_symlink():
+        raise RuntimeError("%s is a symlink; refusing to archive it" % source)
+    if source.is_dir():
+        shutil.copytree(source, destination)
+    else:
+        shutil.copy2(source, destination)
+
+
+def _archive_lock(workspace, name, archive):
+    """Keep the previous version's lock beside its archived files, best effort.
+
+    The lock lives in `.iax/specs`, not in the workflow directory, so a
+    directory-only archive loses the one record that says which catalog and
+    algorithm versions the replaced version used.  A missing or unreadable lock
+    does not block the freeze; audit already reports a missing lock.
+    """
+    lock = workspace / ".iax" / "specs" / ("%s.lock.json" % name)
+    try:
+        if not lock.is_file() or not lock.resolve().is_relative_to(workspace):
+            return
+        destination = archive / "lock.json"
+        if not destination.exists():
+            shutil.copy2(lock, destination)
+    except OSError:
+        return
 
 
 def verb_workflow_freeze(options):
@@ -1536,6 +1773,10 @@ def verb_workflow_freeze(options):
         raise RuntimeError("freezing requires explicit confirmation of the run and its acceptance rules")
     if any(key in declared for key in ("workflow_version", "name", "entry", "provenance")):
         raise RuntimeError("manifest may not override workflow_version, name, entry or provenance")
+    # Evidence belongs to the freeze that produced it.  A re-freeze of an
+    # already-frozen manifest carries the old evidence; it must be replaced by
+    # this freeze's own check, not passed through as a declared field.
+    declared.pop("acceptance_evidence", None)
     # AFTER the reserved keys and BEFORE anything is written: a whitelist that
     # ran later would still have stored the typo it is meant to refuse.
     validate_manifest_extensions(declared)
@@ -1557,6 +1798,92 @@ def verb_workflow_freeze(options):
     if requested is not None and declared_version is None:
         declared["version"] = requested
 
+    checks = declared.get("acceptance_checks")
+    acceptance = None
+    if isinstance(checks, list) and checks:
+        result_file = None
+        if getattr(options, "result", None):
+            result_file = Path(options.result)
+            if not result_file.is_absolute():
+                result_file = workspace / result_file
+            try:
+                result_file = result_file.resolve()
+            except OSError as error:
+                raise RuntimeError("the acceptance result cannot be resolved: %s" % error) from error
+        elif (directory / "result.json").is_file():
+            result_file = (directory / "result.json").resolve()
+        else:
+            # A program writes its result where it was told to; the run record
+            # lists that file as an artifact.  More than one is ambiguous: the
+            # checks must be run against the result the caller means, so refuse
+            # and name the candidates rather than picking the newest.
+            produced = []
+            for artifact in record.get("artifacts") or []:
+                relative = artifact.get("path") if isinstance(artifact, dict) else None
+                if not isinstance(relative, str) or Path(relative).name != "result.json":
+                    continue
+                candidate = (workspace / relative).resolve()
+                if candidate.is_relative_to(workspace) and candidate.is_file():
+                    produced.append(candidate)
+            if len(produced) == 1:
+                result_file = produced[0]
+            elif len(produced) > 1:
+                raise RuntimeError(
+                    "the run wrote %d result.json files; pass --result to name the one the "
+                    "acceptance checks apply to: %s"
+                    % (len(produced), ", ".join(
+                        path.relative_to(workspace).as_posix() for path in produced)))
+        if result_file is None:
+            raise RuntimeError(
+                "freezing a manifest with acceptance_checks needs a result.json: "
+                "pass --result <path>, or run a program that writes one the run record lists")
+        if not result_file.is_relative_to(workspace):
+            raise RuntimeError("the acceptance result must be inside the workspace")
+        if not result_file.is_file():
+            raise RuntimeError("the acceptance result does not exist at %s" % result_file)
+        try:
+            result_document = json.loads(result_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise RuntimeError("the acceptance result cannot be read: %s" % error) from error
+        if not isinstance(result_document, dict):
+            raise RuntimeError("the acceptance result must be a JSON object")
+        if result_document.get("capability") and result_document["capability"] != options.name:
+            raise RuntimeError("the acceptance result belongs to capability %r, not %r"
+                               % (result_document["capability"], options.name))
+        if result_document.get("version") and version and result_document["version"] != version:
+            raise RuntimeError("the acceptance result was produced by version %s, not %s"
+                               % (result_document["version"], version))
+        check_manifest = {"name": options.name, **declared}
+        if version is not None:
+            check_manifest["version"] = version
+        context = {
+            "result": _acceptance_wrap(result_document),
+            "report": _acceptance_wrap(result_document),
+            "manifest": _acceptance_wrap(check_manifest),
+            "inputs": _acceptance_wrap(result_document.get("inputs", {})),
+            "parameters": _acceptance_wrap(result_document.get("parameters", {})),
+        }
+        verdicts = []
+        failed = []
+        for index, check in enumerate(checks, 1):
+            identifier = check.get("id") if isinstance(check, dict) else None
+            expression = check.get("assert") if isinstance(check, dict) else None
+            if not _stated(identifier) or not isinstance(expression, str) or not expression.strip():
+                raise RuntimeError("acceptance_checks[%d] is not a runnable check" % index)
+            ok, measured = _acceptance_check(expression, context)
+            verdicts.append({"id": identifier, "value": None, "threshold": None,
+                             "pass": ok, "measured": measured or "assert: %s" % expression})
+            if not ok:
+                failed.append("%s: %s" % (identifier, measured or expression))
+        if failed:
+            raise RuntimeError("acceptance checks failed: %s" % "; ".join(failed))
+        acceptance = {
+            "result": {"path": result_file.relative_to(workspace).as_posix(),
+                       "sha256": hashlib.sha256(result_file.read_bytes()).hexdigest()},
+            "passed": True,
+            "checks": verdicts,
+        }
+
     target = workflows / options.name
     # A NAME IS ONE COMPONENT, BUT A SYMLINK IS NOT A NAME.  An existing target
     # that resolves outside the workflow root would make the writes below land
@@ -1566,6 +1893,7 @@ def verb_workflow_freeze(options):
         raise RuntimeError("the workflow directory resolves outside the workflow root: %s"
                            % target)
     replaced = None
+    retried = False
     if target.exists():
         if not target.is_dir():
             raise RuntimeError("%s already exists and is not a workflow directory; freezing "
@@ -1577,17 +1905,34 @@ def verb_workflow_freeze(options):
             raise RuntimeError("%s already exists and its manifest records no version; freezing "
                                "does not overwrite a workflow. Remove it, choose another name, or "
                                "freeze it once with a version before advancing it." % target)
-        if version is None:
-            raise RuntimeError("%s already exists at version %s; this freeze names no version. "
-                               "Pass --version (or declare manifest.version) to move it forward."
-                               % (target, previous))
-        if version_key(version) <= version_key(previous):
-            raise RuntimeError("cannot freeze %s at version %s: it is already frozen at %s. A "
-                               "same-name freeze may only move forward; replacing it with an equal "
-                               "or lower version would make the existing history unreachable."
-                               % (options.name, version, previous))
-        archive_previous(target, previous)
-        replaced = {"version": version, "previous_version": previous}
+        try:
+            existing = json.loads((target / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing = {}
+        same_source = (isinstance(existing, dict)
+                       and existing.get("source_sha256") == record["source_sha256"])
+        same_version = version is not None and version_key(version) == version_key(previous)
+        # A FREEZE THAT FAILED BEFORE ITS LOCK OR SKILL WAS WRITTEN LEAVES A
+        # DRAFT CARRYING THE SOURCE HASH.  Retrying the same run at the same
+        # version completes that freeze; it does not need a version bump, and
+        # bumping would make the failed attempt look like a published history
+        # entry.  An active capability keeps the old strictly-higher rule.
+        if (same_source and same_version and isinstance(existing, dict)
+                and existing.get("status") == "draft"):
+            retried = True
+        else:
+            if version is None:
+                raise RuntimeError("%s already exists at version %s; this freeze names no version. "
+                                   "Pass --version (or declare manifest.version) to move it forward."
+                                   % (target, previous))
+            if version_key(version) <= version_key(previous):
+                raise RuntimeError("cannot freeze %s at version %s: it is already frozen at %s. A "
+                                   "same-name freeze may only move forward; replacing it with an equal "
+                                   "or lower version would make the existing history unreachable."
+                                   % (options.name, version, previous))
+            archive = archive_previous(target, previous)
+            _archive_lock(workspace, options.name, archive)
+            replaced = {"version": version, "previous_version": previous}
     try:
         if not target.exists():
             target.mkdir(parents=True)
@@ -1596,19 +1941,24 @@ def verb_workflow_freeze(options):
         manifest.update(declared)
         manifest["source_sha256"] = record["source_sha256"]
         manifest["confirmed_from_run"] = options.run
+        if acceptance is not None:
+            manifest["acceptance_evidence"] = acceptance
         (target / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError as error:
         raise RuntimeError("could not write %s: %s" % (target, error)) from error
     status = manifest.get("status")
-    return {"frozen": True, "name": options.name, "directory": str(target),
-            "status": status if status in ("draft", "active") else "active",
-            "from_run": options.run,
-            "replaced": replaced,
-            "next": ("iam_workflow_list shows it as a draft; iam_workflow_run refuses it "
-                     "until something publishes it") if status == "draft" else
-                    ("iam_workflow_list will show it; iam_workflow_run runs it isolated, "
-                     "because a workflow found in a workspace is not repository code.")}
+    result = {"frozen": True, "name": options.name, "directory": str(target),
+              "status": status if status in ("draft", "active") else "active",
+              "from_run": options.run,
+              "replaced": replaced,
+              "next": ("iam_workflow_list shows it as a draft; iam_workflow_run refuses it "
+                       "until something publishes it") if status == "draft" else
+                      ("iam_workflow_list will show it; iam_workflow_run runs it isolated, "
+                       "because a workflow found in a workspace is not repository code.")}
+    if retried:
+        result["retried"] = True
+    return result
 
 
 def workflow_roots(workspace=None):
@@ -1745,6 +2095,155 @@ def required_inputs_of(entry):
             if isinstance(item, dict) and isinstance(item.get("name"), str)]
 
 
+def manifest_of(entry):
+    """The entry's manifest, or an empty object when it cannot be read."""
+    try:
+        manifest = json.loads((Path(entry["directory"]) / "manifest.json")
+                              .read_text(encoding="utf-8"))
+        return manifest if isinstance(manifest, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _verify_acceptance_evidence(name, manifest, receipt_evidence):
+    """The receipt and the manifest must tell the same acceptance story.
+
+    The result file itself is not shipped, so its hash cannot be re-read here;
+    what the package can still prove is that the manifest's evidence and the
+    receipt's copy are identical, that every check passed, and that the ids are
+    the ones the manifest declares.  A package published before the gate has
+    neither field, and is not retroactively refused.
+    """
+    checks = manifest.get("acceptance_checks")
+    if checks is None:
+        return
+    if not isinstance(checks, list) or not checks:
+        raise RuntimeError("workflow %r declares malformed acceptance_checks" % name)
+    declared = []
+    for check in checks:
+        if (not isinstance(check, dict) or not _stated(check.get("id"))
+                or not _stated(check.get("assert"))):
+            raise RuntimeError("workflow %r has an acceptance check without an id and assert"
+                               % name)
+        declared.append(check["id"])
+    evidence = manifest.get("acceptance_evidence")
+    if not isinstance(evidence, dict) or evidence.get("passed") is not True:
+        raise RuntimeError("workflow %r declares acceptance_checks without passing "
+                           "acceptance_evidence; re-freeze and republish it" % name)
+    verdicts = evidence.get("checks")
+    if not isinstance(verdicts, list) or not verdicts:
+        raise RuntimeError("workflow %r: acceptance evidence records no verdicts" % name)
+    identifiers = []
+    for verdict in verdicts:
+        if not isinstance(verdict, dict) or not _stated(verdict.get("id")):
+            raise RuntimeError("workflow %r: acceptance evidence has a verdict without an id"
+                               % name)
+        if verdict.get("pass") is not True:
+            raise RuntimeError("workflow %r: acceptance check %r did not pass"
+                               % (name, verdict["id"]))
+        identifiers.append(verdict["id"])
+    if identifiers != declared:
+        raise RuntimeError("workflow %r: acceptance evidence names checks %s but the manifest "
+                           "declares %s" % (name, identifiers, declared))
+    result = evidence.get("result")
+    if (not isinstance(result, dict) or not _stated(result.get("path"))
+            or not _stated(result.get("sha256"))):
+        raise RuntimeError("workflow %r: acceptance evidence names no result path and hash"
+                           % name)
+    if receipt_evidence != evidence:
+        raise RuntimeError("workflow %r: publish.json and the manifest record different "
+                           "acceptance evidence" % name)
+
+
+def verify_published_package(directory):
+    """Check a published app's workflows against the receipt beside bridge.py.
+
+    The receipt is written by `iam_app_publish` at the app root.  It is an
+    integrity record, not a signature: it catches a truncated file, a half-
+    copied folder or a workflow edited after publication, but anyone who can
+    write the folder can rewrite both sides.  A verified package may run its
+    workflows in a child process without a `programRunner`; the flag that
+    grants that (`--trusted-package`) is therefore tied to this check.
+    """
+    if not directory:
+        raise RuntimeError("--verify-package needs the published workflows directory")
+    receipt_path = PACKAGE_ROOT / "publish.json"
+    if not receipt_path.is_file():
+        raise RuntimeError("--verify-package needs publish.json beside the app: %s"
+                           % receipt_path)
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise RuntimeError("publish.json cannot be read: %s" % error) from error
+    workflows = receipt.get("workflows") if isinstance(receipt, dict) else None
+    if not isinstance(workflows, list) or not workflows:
+        raise RuntimeError("publish.json names no workflows")
+
+    expected = {}
+    for item in workflows:
+        if not isinstance(item, dict):
+            raise RuntimeError("publish.json has a workflow entry that is not an object")
+        name = item.get("name")
+        manifest_hash = item.get("manifestSha256")
+        entry_hash = item.get("entrySha256")
+        if not isinstance(name, str) or not name:
+            raise RuntimeError("publish.json has a workflow entry without a name")
+        if name in expected:
+            raise RuntimeError("publish.json names workflow %r twice" % name)
+        if not isinstance(manifest_hash, str) or not isinstance(entry_hash, str):
+            raise RuntimeError("publish.json does not hash workflow %r" % name)
+        expected[name] = (manifest_hash, entry_hash, item.get("acceptanceEvidence"))
+
+    root = Path(directory).resolve()
+    found = {}
+    for manifest_path in sorted(root.glob("*/manifest.json")):
+        folder = manifest_path.parent.resolve()
+        if not folder.is_relative_to(root):
+            raise RuntimeError("a published manifest escapes the workflows directory: %s"
+                               % manifest_path)
+        found[manifest_path.parent.name] = folder
+    extra = sorted(set(found) - set(expected))
+    if extra:
+        raise RuntimeError("workflows not named by publish.json: %s" % ", ".join(extra))
+
+    for name, (manifest_hash, entry_hash, receipt_evidence) in expected.items():
+        folder = found.get(name)
+        if folder is None:
+            raise RuntimeError("publish.json names workflow %r, but it is missing" % name)
+        manifest_path = folder / "manifest.json"
+        if hashlib.sha256(manifest_path.read_bytes()).hexdigest() != manifest_hash:
+            raise RuntimeError("workflow %r changed after publication: manifest hash differs"
+                               % name)
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise RuntimeError("workflow %r has no readable manifest: %s" % (name, error)) from error
+        if not isinstance(manifest, dict):
+            raise RuntimeError("workflow %r has a manifest that is not an object" % name)
+        _verify_acceptance_evidence(name, manifest, receipt_evidence)
+        lock_path = folder / "lock.json"
+        if lock_path.is_file():
+            try:
+                lock = json.loads(lock_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as error:
+                raise RuntimeError("workflow %r has an unreadable lock.json: %s"
+                                   % (name, error)) from error
+            if not isinstance(lock, dict) or lock.get("acceptance") != manifest.get("acceptance_evidence"):
+                raise RuntimeError("workflow %r: lock.json and the manifest record different "
+                                   "acceptance evidence" % name)
+        entry_name = manifest.get("entry", "workflow.py")
+        if (not isinstance(entry_name, str) or not entry_name or "/" in entry_name
+                or "\\" in entry_name or entry_name in (".", "..")):
+            raise RuntimeError("workflow %r names an invalid entry: %r" % (name, entry_name))
+        entry_path = (folder / entry_name).resolve()
+        if not entry_path.is_relative_to(folder) or not entry_path.is_file():
+            raise RuntimeError("workflow %r has no local entry %r" % (name, entry_name))
+        if hashlib.sha256(entry_path.read_bytes()).hexdigest() != entry_hash:
+            raise RuntimeError("workflow %r changed after publication: entry hash differs"
+                               % name)
+    return True
+
+
 def verb_workflow_list(options):
     roots = ([(Path(options.directory), "builtin")] if options.directory
              else workflow_roots(options.workspace))
@@ -1790,13 +2289,14 @@ else:
 '''
 
 
-def run_isolated(entry, supplied, timeout_seconds, workspace=None):
+def run_isolated(entry, supplied, timeout_seconds, workspace=None, trusted=False):
     """Run a workspace workflow in a child process and return what it said."""
     driver = WORKFLOW_DRIVER.format(
         directory=entry["directory"],
         module=Path(entry["entry"]).stem,
         arguments=json.dumps(supplied, ensure_ascii=False))
-    outcome = run_program(driver, timeout_seconds, workspace=workspace)
+    outcome = run_program(driver, timeout_seconds, workspace=workspace,
+                          allow_unsandboxed=trusted)
     if outcome["timeout"]:
         return {"ok": False, "workflow": entry["name"],
                 "refused": "the workflow did not finish within %g seconds" % timeout_seconds}
@@ -1816,13 +2316,179 @@ def run_isolated(entry, supplied, timeout_seconds, workspace=None):
                            % outcome["stderr"][-400:]}
 
 
+ACCEPTANCE_CALLS = {
+    "all": all, "any": any, "len": len, "sorted": sorted, "set": set,
+    "sum": sum, "min": min, "max": max, "abs": abs, "bool": bool,
+    "int": int, "float": float, "str": str, "isinstance": isinstance,
+}
+
+ACCEPTANCE_NODES = (
+    ast.Expression, ast.BoolOp, ast.And, ast.Or,
+    ast.UnaryOp, ast.Not, ast.USub, ast.UAdd,
+    ast.BinOp, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod,
+    ast.Compare, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
+    ast.In, ast.NotIn, ast.Is, ast.IsNot,
+    ast.Call, ast.Name, ast.Load, ast.Store,
+    ast.Constant, ast.Subscript, ast.Slice, ast.Attribute,
+    ast.List, ast.Tuple, ast.Dict, ast.Set, ast.IfExp,
+    ast.ListComp, ast.GeneratorExp, ast.SetComp, ast.DictComp, ast.comprehension,
+)
+
+
+class _AcceptanceMapping(dict):
+    """JSON objects reached as attributes: `result.value`, `manifest.inputs`."""
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        try:
+            return self[name]
+        except KeyError as error:
+            raise AttributeError(name) from error
+
+
+def _acceptance_wrap(value):
+    if isinstance(value, dict):
+        return _AcceptanceMapping({key: _acceptance_wrap(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return [_acceptance_wrap(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_acceptance_wrap(item) for item in value)
+    return value
+
+
+class _AcceptanceVisitor(ast.NodeVisitor):
+    """Reject everything the acceptance dialect does not need.
+
+    The checks are user-authored data, but they run in the bridge process; the
+    visitor keeps the surface to literals, comparisons, collections,
+    comprehensions, attribute/subscript reads and a short call list.  Attribute
+    *calls* are refused, which is what keeps `"{}".format(...)` and similar
+    introspection paths out even though plain attribute reads are allowed.
+    """
+
+    def __init__(self, names, bound):
+        self.names = set(names)
+        self.bound = set(bound)
+
+    def generic_visit(self, node):
+        if type(node) not in ACCEPTANCE_NODES:
+            raise ValueError("acceptance expression uses %s" % type(node).__name__)
+        super().generic_visit(node)
+
+    def visit_Name(self, node):
+        if isinstance(node.ctx, ast.Store):
+            if node.id.startswith("_"):
+                raise ValueError("acceptance target %r is not allowed" % node.id)
+            return
+        if node.id.startswith("_") or (
+                node.id not in self.names and node.id not in self.bound
+                and node.id not in ACCEPTANCE_CALLS):
+            raise ValueError("name %r is not available to an acceptance check" % node.id)
+
+    def visit_Attribute(self, node):
+        if node.attr.startswith("_"):
+            raise ValueError("attribute %r is not available" % node.attr)
+        self.generic_visit(node)
+
+    def visit_Call(self, node):
+        if not isinstance(node.func, ast.Name) or node.func.id not in ACCEPTANCE_CALLS:
+            raise ValueError("only %s may be called" % ", ".join(sorted(ACCEPTANCE_CALLS)))
+        self.generic_visit(node)
+
+    def visit_BinOp(self, node):
+        if isinstance(node.op, ast.Mult) and any(
+                isinstance(side, ast.Constant) and isinstance(side.value, (str, list, tuple))
+                for side in (node.left, node.right)):
+            raise ValueError("string and collection multiplication is not allowed")
+        self.generic_visit(node)
+
+    def visit_comprehension(self, node):
+        if not isinstance(node.target, ast.Name):
+            raise ValueError("acceptance comprehensions must bind one name")
+        self.generic_visit(node)
+
+
+def _acceptance_check(expression, context):
+    """(pass, measured) for one assertion, with the expression's own failure."""
+    if len(expression) > 4000:
+        return False, "acceptance assertion is longer than 4000 characters"
+    try:
+        tree = ast.parse(expression, mode="eval")
+    except SyntaxError as error:
+        return False, "syntax error: %s" % error
+    bound = {node.id for node in ast.walk(tree)
+             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+    try:
+        _AcceptanceVisitor(context.keys(), bound).visit(tree)
+        value = eval(compile(tree, "<acceptance>", "eval"),
+                     {"__builtins__": {}, **ACCEPTANCE_CALLS, **context}, {})
+        return bool(value), None
+    except Exception as error:           # noqa: BLE001 - a check failing is a verdict
+        return False, "%s: %s" % (type(error).__name__, error)
+
+
+def _attach_acceptance(result, manifest):
+    """Run manifest.acceptance_checks against a successful workflow report.
+
+    The checks are data, so a failure is a verdict, not a failed tool call.  The
+    verdicts are appended to the report's existing `verdicts` array (the result
+    schema's field) and summarized in `acceptance` beside the report.
+    """
+    if not isinstance(result, dict) or not result.get("ok"):
+        return result
+    report = result.get("report")
+    if not isinstance(report, dict):
+        return result
+    checks = manifest.get("acceptance_checks") if isinstance(manifest, dict) else None
+    if not isinstance(checks, list) or not checks:
+        return result
+    context = {
+        "result": _acceptance_wrap(report),
+        "report": _acceptance_wrap(report),
+        "manifest": _acceptance_wrap(manifest),
+        "inputs": _acceptance_wrap(report.get("inputs", {})),
+        "parameters": _acceptance_wrap(report.get("parameters", {})),
+    }
+    verdicts = []
+    passed = True
+    for index, check in enumerate(checks, 1):
+        identifier = check.get("id") if isinstance(check, dict) else None
+        expression = check.get("assert") if isinstance(check, dict) else None
+        if not _stated(identifier) or not isinstance(expression, str) or not expression.strip():
+            verdicts.append({"id": str(identifier or "check-%d" % index),
+                             "value": None, "threshold": None, "pass": False,
+                             "measured": "invalid acceptance check"})
+            passed = False
+            continue
+        ok, measured = _acceptance_check(expression, context)
+        verdicts.append({"id": identifier, "value": None, "threshold": None,
+                         "pass": ok, "measured": measured or "assert: %s" % expression})
+        if not ok:
+            passed = False
+    existing = report.get("verdicts")
+    if not isinstance(existing, list):
+        existing = []
+    existing.extend(verdicts)
+    report["verdicts"] = existing
+    result["acceptance"] = {"passed": passed, "checks": verdicts}
+    return result
+
+
 def verb_workflow_run(options):
     """Run a frozen workflow by name.
-
     This is what "固化" means concretely: the program that was written and
     confirmed once is addressed by a name, and its manifest says what it needs.
     HOW it runs is decided by where it was found -- see `run_isolated`.
     """
+    if options.trusted_package and not options.verify_package:
+        raise RuntimeError("--trusted-package requires --verify-package")
+    if options.verify_package:
+        try:
+            verify_published_package(options.directory)
+        except RuntimeError as error:
+            return {"ok": False, "workflow": options.name, "refused": str(error)}
+
     catalog = {entry["name"]: entry for entry in
                workflow_catalog(options.workspace, options.directory)}
     entry = catalog.get(options.name)
@@ -1844,6 +2510,33 @@ def verb_workflow_run(options):
                            "run it, then iam_workflow_freeze makes it executable"
                            % options.name}
 
+    manifest = manifest_of(entry)
+    expected_source = manifest.get("source_sha256")
+    if isinstance(expected_source, str) and expected_source:
+        try:
+            source_text = (Path(entry["directory"]) / entry["entry"]).read_text(encoding="utf-8")
+        except OSError as error:
+            return {"ok": False, "workflow": options.name,
+                    "refused": "workflow %r has no readable entry: %s" % (options.name, error)}
+        actual_source = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+        if actual_source != expected_source:
+            return {"ok": False, "workflow": options.name,
+                    "refused": "workflow %r changed after it was frozen: the recorded "
+                               "source hash is %s, the file is %s"
+                               % (options.name, expected_source, actual_source)}
+    required_catalog = manifest.get("requires_catalog")
+    if isinstance(required_catalog, int) and not isinstance(required_catalog, bool):
+        current_catalog = algorithm_environment().get("catalog")
+        if not isinstance(current_catalog, int):
+            return {"ok": False, "workflow": options.name,
+                    "refused": "workflow %r requires algorithm catalog %d, but this build "
+                               "cannot report its catalog version" % (options.name, required_catalog)}
+        if current_catalog < required_catalog:
+            return {"ok": False, "workflow": options.name,
+                    "refused": "workflow %r requires algorithm catalog %d; this build has %d. "
+                               "Upgrade the platform or re-freeze it against this catalog."
+                               % (options.name, required_catalog, current_catalog)}
+
     supplied = json.loads(options.arguments) if options.arguments else {}
     declarations = required_inputs_of(entry)
     missing = [item["name"] for item in declarations if item["name"] not in supplied]
@@ -1858,8 +2551,11 @@ def verb_workflow_run(options):
         return {"ok": False, "workflow": options.name, "needs_input": True,
                 "questions": input_questions(declarations, missing),
                 "refused": "missing required inputs: %s" % ", ".join(missing)}
-    if entry["provenance"] == "workspace":
-        return run_isolated(entry, supplied, options.timeout_seconds, options.workspace)
+    if entry["provenance"] == "workspace" or options.isolate:
+        return _attach_acceptance(
+            run_isolated(entry, supplied, options.timeout_seconds, options.workspace,
+                         trusted=bool(options.isolate and options.trusted_package)),
+            manifest)
 
     directory = Path(entry["directory"])
     sys.path.insert(0, str(directory))
@@ -1881,7 +2577,8 @@ def verb_workflow_run(options):
         # A workflow's refusal is an ANSWER about the data, not a failure of the
         # tool call, so it comes back as a value the model can read and act on.
         return {"ok": False, "refused": str(refusal), "workflow": options.name}
-    return {"ok": True, "workflow": options.name, "report": report}
+    return _attach_acceptance(
+        {"ok": True, "workflow": options.name, "report": report}, manifest)
 
 
 # --------------------------------------------------------------------------
@@ -1938,6 +2635,12 @@ def main(argv=None):
     workflow.add_argument("--workspace", default=None)
     workflow.add_argument("--directory", default=None)
     workflow.add_argument("--timeout-seconds", type=float, default=1800.0)
+    workflow.add_argument("--verify-package", action="store_true",
+                          help="check the workflows against publish.json beside bridge.py")
+    workflow.add_argument("--isolate", action="store_true",
+                          help="run even a builtin workflow in a child process")
+    workflow.add_argument("--trusted-package", action="store_true",
+                          help="with --verify-package, allow a verified workflow child without a programRunner")
     workflow.set_defaults(handler=verb_workflow_run)
 
     freeze = verbs.add_parser("workflow-freeze")
@@ -1952,10 +2655,23 @@ def main(argv=None):
                         help="semver to freeze as; a strictly higher one may replace an existing "
                              "workflow of the same name, whose previous files are kept under "
                              "versions/<old>/")
+    freeze.add_argument("--result", default=None,
+                        help="a result.json whose acceptance_checks all pass; default: the "
+                             "recorded run's own result.json")
+    freeze.add_argument("--lock-held", action="store_true", help=argparse.SUPPRESS)
     freeze.set_defaults(handler=verb_workflow_freeze)
 
     options = parser.parse_args(argv)
     try:
+        # The forge holds the same lock while it writes the lock file, skill and
+        # active status around this call; it passes --lock-held so the two
+        # processes do not deadlock.  A direct bridge freeze takes it here.
+        if (getattr(options, "verb", None) == "workflow-freeze"
+                and not getattr(options, "lock_held", False)
+                and options.workspace
+                and Path(options.workspace).is_dir()):
+            with workspace_lock(options.workspace, "freeze"):
+                return emit(options.handler(options))
         return emit(options.handler(options))
     except Exception as error:                                 # noqa: BLE001
         return fail("%s: %s" % (type(error).__name__, error))

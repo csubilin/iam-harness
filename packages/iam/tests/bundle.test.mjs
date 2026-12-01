@@ -53,6 +53,7 @@ test('the IAM packages ship every Python file and data tree their halves run', (
   const expected = [
     ['mining-repository', ['python/repository.py', 'python/apply_edit.py', 'python/vendor']],
     ['capability-forge', ['python/capability.py', 'templates', 'schemas']],
+    ['app-publisher', ['functions/**/*.py', 'functions/**/manifest.json']],
   ]
   for (const [packageName, entries] of expected) {
     const pkg = JSON.parse(readFileSync(join(iamRoot, packageName, 'package.json'), 'utf8'))

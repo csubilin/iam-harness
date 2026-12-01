@@ -17,6 +17,8 @@
 过程和用户认可的成果；`capability_candidates` 把工作区里最近的运行按程序哈希汇总，
 给出最新一次 run、产物和是否已冻结。它只提出证据，**不替用户做决定**：结果是否
 被认可、下次是否还会问，要由人回答，然后才 `capability_freeze --confirmed`。
+候选优先读 `<工作区>/.iax/runs/index.jsonl`；索引缺失、或有 run 目录不在索引里时，
+回退扫描并重建索引，所以旧工作区与手工放进去的运行不会被漏掉。
 
 **固化后的能力允许只跑一部分。** 冻结不是把整条流水线每次重跑：manifest 的
 `steps[].id` 是可选步骤名，`steps` 输入选择跑哪几步，`resume` 让已认可的上一次
@@ -177,7 +179,8 @@ manifest 的 `steps[]` 除了给人读的 `does/refuses`，还可以带：
   本次要跑的步骤；省略则全跑；空选择被拒绝。
 - `resume`（`kind: path`）：上一次的 `result.json`。被跳过的先决步骤只有在**上次
   确实执行过**且结果仍携带它的 `produces` 字段时，才能顶替；仅仅有一个空的
-  `solids` 键不算。
+  `solids` 键不算。resume 还会核对结果的 `capability`、`version` 与当前输入哈希：
+  来自另一个能力、另一个版本或另一份输入的结果会被拒绝，不会被当成先决产物。
 
 部分执行的规则是**拒绝，不是静默补跑**：
 
@@ -277,9 +280,19 @@ ingest 是 `source` / `format`，model 是 `input` / `mode`，report 是 `result
 SKILL → **最后**把冻结后的 manifest 置为 `status: "active"`。顺序是刻意的：`active`
 只在 lock 和 skill 都已经存在之后才写，这样进程在 bridge 与 lock（或 skill）之间失败时，
 目标仍是 draft，`iam_workflow_run` 会拒绝，而不是把一次没写完的发布当成可用能力。
+forge 在冻结全程持有 `<工作区>/.iax/locks/workspace.lock`，并以 `--lock-held`
+调用 bridge；同一工作区的另一个 freeze/publish 会等待，超过超时后明确拒绝。
 占位（`manifest.placeholder`）是 error，所以 **原样模板 freeze 在调用 bridge 之前就被
 拒绝**，不会留下半冻结的目录。bridge 是唯一的冻结入口；工坊只补五件事：规范快照、
-版本归因、lock 文件、调用 SKILL、最终状态。步骤契约（`id` / `requires` / 保留输入
+版本归因、lock 文件、调用 SKILL、最终状态。
+
+**验收是冻结门控，不是冻结后的说明。** manifest 带 `acceptance_checks` 时，bridge
+在写文件之前用运行时同一求值器执行它们，任一失败即拒绝冻结；结果默认取这次 run
+的 `result.json`（运行目录或 run 记录里的产物），也可用 `capability_freeze` 的
+`result` / CLI 的 `--result` 指定。通过的冻结在 manifest 与 lock 里写入
+`acceptance_evidence`（结果路径、sha256、逐条 verdict），audit 与发布读到的是证据，
+不是调用方的一句 `confirmed`。工坊的 scaffold 模板四条 `acceptance_checks` 都可直接
+执行，替换计算后仍应按新语义修改阈值。步骤契约（`id` / `requires` / 保留输入
 `steps` / `resume`）随 manifest 一起冻结；冻结后的下一次 `iam_workflow_run` 可以把
 `steps`/`resume` 作为普通输入传进去，执行仍然只有 bridge 一个入口。
 
@@ -306,7 +319,7 @@ sha256 前 16 位；`specs` 是冻结时各 spec 的 `version`，供 audit 发�
 `replaced_scaffold: true`，这不是静默覆盖。
 
 manifest 里若出现 `workflow_version` / `name` / `entry` / `provenance` /
-`source_sha256` / `confirmed_from_run`，它们属于平台记录，工坊在调 bridge 前剔除，
+`source_sha256` / `confirmed_from_run` / `acceptance_evidence`，它们属于平台记录，工坊在调 bridge 前剔除，
 并把这些键记进结果的 `ignored_reserved_keys`。`status` 不在剔除之列：工坊把它改为
 `draft` 交给 bridge，冻结流程自己决定何时写成 `active`。
 
@@ -331,8 +344,14 @@ manifest 里若出现 `workflow_version` / `name` / `entry` / `provenance` /
 | 已冻结的 manifest 没有 `lock.json` | warning：冻结记录缺失，catalog/算法/schema 版本无从核对 |
 | `lock.json` 读不出或不是 JSON 对象 | error：冻结记录损坏，不能把它当成“没有 lock”跳过 |
 | `lock.specs` 不是对象 | error：冻结记录形状不对，不能按“没有规范”继续 |
+| `lock.schemas` 不是对象 | error：冻结记录形状不对，不能按“没有 schema”继续 |
+| `lock.schemas` 与当前 schema 哈希不一致 | warning：结果契约已漂移，冻结时的 schema 不是当前这份 |
 | `lock.version` ≠ 当前 `manifest.version` | warning：冻结后又改过 |
 | `lock.catalog` < 当前 catalog | warning：平台算法升级了，建议复测 |
+| `acceptance_evidence.result` 不在 workspace、文件缺失或 sha256 不符 | error：冻结时的验收结果不可复核 |
+| `acceptance_evidence.checks` 为空、形状不对、有条目不通过，或 id 与 `acceptance_checks` 不一致 | error：证据不属于当前契约，或声称通过了没通过的检查 |
+| manifest 有 `acceptance_checks` 但没有 `acceptance_evidence` | warning：门控之前或绕过工坊的冻结，无法复核；重新冻结即可补证据 |
+| `lock.acceptance` 与 manifest 的 `acceptance_evidence` 不一致 | error：冻结记录与契约各说一套，冻结后被改过 |
 | `result.json` 的 `artifacts[].path` 不存在或 sha 不符 | error：结果与产物对不上 |
 | `figures.json` 的 `source.sha256` ≠ 对应产物 | error：旧图配新模型 |
 | `specs/*.json` 缺失，或 `version` 与 lock 不一致 | warning |

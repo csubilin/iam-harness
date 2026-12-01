@@ -1,0 +1,45 @@
+{
+  "name": "render-document",
+  "title": "把矿山文档渲染成 PNG",
+  "answers": "用平台自己的无界面渲染器给 .iam/.iamh 文档出一张 PNG；尺寸、视角和整幅取景可在下面指定，没给的用默认值。",
+  "inputs": {
+    "required": [
+      {
+        "name": "document",
+        "kind": "path",
+        "means": "要渲染的 .iam/.iamh 文档。相对路径按 APP 的 workspace 目录解析。",
+        "refused_when": "文件不存在，或渲染器读不了这个文档。"
+      }
+    ],
+    "optional": [
+      {
+        "name": "out",
+        "kind": "path",
+        "means": "PNG 输出路径。省略时写在文档旁，名为 <文档名>.render.png。",
+        "why_not_inferred": "省略时输出名由文档名决定，不必填。"
+      },
+      {
+        "name": "width",
+        "kind": "number",
+        "means": "画面宽度（像素），默认 1600，最小 64。"
+      },
+      {
+        "name": "height",
+        "kind": "number",
+        "means": "画面高度（像素），默认 900，最小 64。"
+      },
+      {
+        "name": "view",
+        "kind": "enum",
+        "choices": ["iso", "top", "front", "side", "section", "current"],
+        "means": "相机预设；section 取第一个剖面。都不选时按整幅取景。",
+        "why_not_inferred": "从哪个角度看，是这次画图的目的，推不出来。"
+      },
+      {
+        "name": "fit",
+        "kind": "boolean",
+        "means": "先框住整份文档再出图。"
+      }
+    ]
+  }
+}

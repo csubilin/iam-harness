@@ -140,7 +140,7 @@ def _selection(value, identifiers):
     return ordered
 
 
-def _resume_state(path, declared):
+def _resume_state(path, declared, capability, version, current_inputs):
     """The outputs a previous result carries, and the steps that produced them.
 
     A skipped step counts as satisfied only when the previous result SAYS it ran
@@ -148,15 +148,51 @@ def _resume_state(path, declared):
     not enough: a partial result that skipped `compute` has an empty list there,
     and treating that as a computed product would be the silent full-run this
     contract exists to prevent.
+
+    A RESULT FROM ANOTHER CAPABILITY, VERSION OR INPUT IS NOT A PREREQUISITE.
+    The fields can have the same names and still mean different data; the result
+    states its capability, version and input hashes, and they are checked before
+    any of its products are accepted.
     """
     if path is None:
         return {}, set()
+    workspace = os.environ.get("IAX_EXECUTION_WORKSPACE")
+    if workspace:
+        workspace_path = Path(workspace).resolve()
+        candidate = Path(path)
+        if not candidate.is_absolute():
+            candidate = workspace_path / candidate
+        try:
+            if not candidate.resolve().is_relative_to(workspace_path):
+                raise WorkflowError("resume result must be inside the workspace")
+        except OSError as error:
+            raise WorkflowError("resume result cannot be resolved: %s" % error)
     try:
         previous = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise WorkflowError("resume result cannot be read at %s: %s" % (path, error))
     if not isinstance(previous, dict):
         raise WorkflowError("resume result must be a JSON object")
+    previous_capability = previous.get("capability")
+    if isinstance(previous_capability, str) and previous_capability != capability:
+        raise WorkflowError("resume result belongs to capability %r, not %r"
+                            % (previous_capability, capability))
+    previous_version = previous.get("version")
+    if isinstance(previous_version, str) and isinstance(version, str) \
+            and previous_version != version:
+        raise WorkflowError("resume result was produced by version %s, not %s"
+                            % (previous_version, version))
+    previous_inputs = previous.get("inputs")
+    if isinstance(previous_inputs, dict):
+        for name, current in current_inputs.items():
+            old = previous_inputs.get(name)
+            if not isinstance(old, dict) or not isinstance(current, dict):
+                continue
+            old_hash, current_hash = old.get("sha256"), current.get("sha256")
+            if isinstance(old_hash, str) and isinstance(current_hash, str) \
+                    and old_hash != current_hash:
+                raise WorkflowError("resume result was produced from a different input %r"
+                                    % name)
     executed = set()
     run = previous.get("run")
     if isinstance(run, dict):
@@ -285,7 +321,7 @@ def run(input=None, mode=None, steps=None, resume=None, out=None, log=None, **ex
 
     identifiers = [step["id"] for step in declared]
     requested = _selection(steps, identifiers)
-    state, resumed = _resume_state(resume, declared)
+    state, resumed = _resume_state(resume, declared, CAPABILITY, VERSION, result_inputs)
     executed, skipped = [], []
     for step in declared:
         identifier = step["id"]

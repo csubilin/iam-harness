@@ -29,6 +29,7 @@ acts on, and only "could not be attempted" is an error.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -65,7 +66,69 @@ STAGES = ("ingest", "model", "report")
 # only enforce a closed set, so the set is closed.
 INPUT_KINDS = ("path", "resource-id", "enum", "number", "list", "material-label", "boolean")
 RESERVED_MANIFEST_KEYS = ("workflow_version", "name", "entry", "provenance",
-                          "source_sha256", "confirmed_from_run")
+                          "source_sha256", "confirmed_from_run", "acceptance_evidence")
+LOCK_TIMEOUT_SECONDS = 60.0
+LOCK_STALE_SECONDS = 3600.0
+
+
+def _lock_started(lock):
+    try:
+        owner = json.loads((lock / "owner.json").read_text(encoding="utf-8"))
+        started = owner.get("started") if isinstance(owner, dict) else None
+        if isinstance(started, (int, float)):
+            return float(started)
+    except (OSError, ValueError):
+        pass
+    try:
+        return lock.stat().st_mtime
+    except OSError:
+        return None
+
+
+@contextlib.contextmanager
+def workspace_lock(workspace, purpose, timeout=LOCK_TIMEOUT_SECONDS):
+    """The same lock the bridge and the publisher use, around a forge freeze.
+
+    The forge calls the bridge with --lock-held inside this section; the bridge
+    uses the same directory as its own direct-freeze lock, so two sessions cannot
+    interleave the target draft, lock file, skill and active marker.
+    """
+    root = Path(workspace).resolve()
+    locks = (root / ".iax" / "locks").resolve()
+    if not locks.is_relative_to(root):
+        raise RuntimeError("the lock directory escapes the workspace")
+    try:
+        locks.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise RuntimeError("could not create the workspace lock directory: %s" % error) from error
+    lock = locks / "workspace.lock"
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            lock.mkdir()
+            break
+        except FileExistsError:
+            started = _lock_started(lock)
+            if started is not None and time.time() - started > LOCK_STALE_SECONDS:
+                shutil.rmtree(lock, ignore_errors=True)
+                continue
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "another capability operation is running in this workspace (lock: %s); "
+                    "wait for it or remove the lock if no other session is active" % lock)
+            time.sleep(0.1)
+        except OSError as error:
+            raise RuntimeError("could not take the workspace lock: %s" % error) from error
+    try:
+        try:
+            (lock / "owner.json").write_text(json.dumps({
+                "pid": os.getpid(), "purpose": purpose, "started": time.time(),
+            }), encoding="utf-8")
+        except OSError:
+            pass
+        yield
+    finally:
+        shutil.rmtree(lock, ignore_errors=True)
 
 # A scaffold is a DRAFT with questions in it.  `TODO:` is the machine-visible
 # marker a reader can also see; the sentences below are what the first templates
@@ -1289,7 +1352,14 @@ def command_freeze(options):
 
     command = [sys.executable, "-X", "utf8", str(BRIDGE), "workflow-freeze",
                "--name", name, "--run", options.run, "--workspace", str(workspace),
-               "--manifest", json.dumps(declared, ensure_ascii=False), "--confirmed"]
+               "--manifest", json.dumps(declared, ensure_ascii=False), "--confirmed",
+               "--lock-held"]
+    if getattr(options, "result", None):
+        result_path = Path(options.result)
+        if not result_path.is_absolute():
+            result_path = workspace / result_path
+        _check_inside(workspace, result_path, "the acceptance result")
+        command += ["--result", str(result_path)]
     try:
         completed = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
     except BaseException:
@@ -1353,6 +1423,8 @@ def command_freeze(options):
         "specs": specs,
         "frozen_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
+    if frozen_manifest.get("acceptance_evidence"):
+        lock["acceptance"] = frozen_manifest["acceptance_evidence"]
     if ignored:
         lock["ignored_reserved_keys"] = ignored
     if versions_error:
@@ -1412,6 +1484,111 @@ def _artifact_path(workspace, owner, value):
         if candidate.exists():
             return candidate
     return owner / path
+
+
+def _audit_acceptance(workspace, name, manifest, lock, findings):
+    """Check the acceptance evidence a freeze recorded, not just its shape.
+
+    THE EVIDENCE IS THE DIFFERENCE BETWEEN "reviewed" AND "checked".  A freeze
+    with acceptance_checks stores the result it evaluated and each verdict; an
+    audit that did not read them would accept a deploy where the result was
+    deleted or edited after the freeze, or where the lock and the manifest
+    describe two different checks.  A capability frozen before the gate has no
+    evidence -- that is a warning, because it cannot be re-verified, not a
+    claim that it failed.
+    """
+    checks = manifest.get("acceptance_checks")
+    declared = checks if isinstance(checks, list) else []
+    evidence = manifest.get("acceptance_evidence")
+    if evidence is None:
+        if declared:
+            findings.append(_finding(
+                "audit.acceptance", "warning", name,
+                "manifest declares acceptance_checks but records no acceptance_evidence; "
+                "it was frozen before the gate or outside the forge, so its acceptance "
+                "cannot be re-verified -- re-freeze to record a passing result"))
+        return
+    if not isinstance(evidence, dict):
+        findings.append(_finding("audit.acceptance", "error", name,
+                                 "manifest.acceptance_evidence must be an object; the freeze "
+                                 "record is malformed"))
+        return
+    result = evidence.get("result")
+    if not isinstance(result, dict):
+        findings.append(_finding("audit.acceptance", "error", name,
+                                 "acceptance evidence names no result; the checks cannot be "
+                                 "traced to the document they ran against"))
+    else:
+        relative = result.get("path")
+        digest = result.get("sha256")
+        if not _nonempty_string(relative) or not _nonempty_string(digest):
+            findings.append(_finding("audit.acceptance", "error", name,
+                                     "acceptance evidence must name the result path and its "
+                                     "sha256; the record is malformed"))
+        else:
+            candidate = Path(relative)
+            if not candidate.is_absolute():
+                candidate = workspace / candidate
+            try:
+                candidate = candidate.resolve()
+            except OSError:
+                candidate = None
+            if candidate is None or not _inside(workspace, candidate):
+                findings.append(_finding("audit.acceptance", "error", name,
+                                         "the acceptance result escapes the workspace: %s"
+                                         % relative))
+            elif not candidate.is_file():
+                findings.append(_finding("audit.acceptance", "error", name,
+                                         "the acceptance result is missing: %s" % relative))
+            elif _sha256(candidate) != digest:
+                findings.append(_finding("audit.acceptance", "error", name,
+                                         "the acceptance result changed after the freeze: %s"
+                                         % relative))
+    verdicts = evidence.get("checks")
+    if not isinstance(verdicts, list) or not verdicts:
+        findings.append(_finding("audit.acceptance", "error", name,
+                                 "acceptance evidence records no verdicts; a freeze whose checks "
+                                 "left no record cannot be distinguished from one that never ran"))
+    else:
+        identifiers = []
+        malformed = False
+        for check in verdicts:
+            if not isinstance(check, dict) or not _nonempty_string(check.get("id")):
+                malformed = True
+                continue
+            identifiers.append(check["id"])
+            if check.get("pass") is not True:
+                findings.append(_finding("audit.acceptance", "error", name,
+                                         "acceptance check %r did not pass in the evidence; "
+                                         "a freeze cannot claim a failing check"
+                                         % check["id"]))
+        if malformed:
+            findings.append(_finding("audit.acceptance", "error", name,
+                                     "acceptance evidence carries a verdict without an id; "
+                                     "the record is malformed"))
+        declared_ids = [item.get("id") for item in declared if isinstance(item, dict)]
+        if declared and identifiers != declared_ids:
+            findings.append(_finding("audit.acceptance", "error", name,
+                                     "the acceptance evidence names checks %s but the manifest "
+                                     "declares %s; the evidence belongs to a different contract"
+                                     % (identifiers, declared_ids)))
+        if not declared:
+            findings.append(_finding("audit.acceptance", "warning", name,
+                                     "manifest records acceptance evidence but declares no "
+                                     "acceptance_checks; the rules were removed after the freeze"))
+    if evidence.get("passed") is not True:
+        findings.append(_finding("audit.acceptance", "error", name,
+                                 "acceptance evidence does not say the checks passed"))
+    if isinstance(lock, dict):
+        recorded = lock.get("acceptance")
+        if recorded is None:
+            findings.append(_finding("audit.acceptance", "warning", name,
+                                     "the lock records no acceptance evidence; it predates the "
+                                     "gate or was written outside the forge"))
+        elif recorded != evidence:
+            findings.append(_finding("audit.acceptance", "error", name,
+                                     "the lock and the manifest record different acceptance "
+                                     "evidence; one of them was changed after the freeze"))
 
 
 def _audit_results(workspace, name, findings):
@@ -1666,6 +1843,33 @@ def command_audit(options):
                                          "produce different numbers"
                                          % (lock["catalog"], current["catalog"])))
                 entry["findings"] += 1
+            schemas = lock.get("schemas")
+            if schemas is not None and not isinstance(schemas, dict):
+                findings.append(_finding("audit.schemas", "error", name,
+                                         "lock.schemas must be an object; the freeze "
+                                         "record is malformed"))
+                entry["findings"] += 1
+            elif schemas is None:
+                findings.append(_finding("audit.schemas", "warning", name,
+                                         "the lock records no schema hashes; the result "
+                                         "contract it was frozen against is unrecorded"))
+                entry["findings"] += 1
+            else:
+                for kind, digest in schemas.items():
+                    path = (SCHEMAS / ("%s.schema.json" % kind)).resolve()
+                    if not path.is_relative_to(SCHEMAS.resolve()) or not path.is_file():
+                        findings.append(_finding("audit.schemas", "warning",
+                                                 "%s.%s" % (name, kind),
+                                                 "the lock names a schema this build does "
+                                                 "not carry"))
+                        entry["findings"] += 1
+                    elif not isinstance(digest, str) or _sha256_16(path) != digest:
+                        findings.append(_finding("audit.schemas", "warning",
+                                                 "%s.%s" % (name, kind),
+                                                 "the schema hash moved after this freeze; "
+                                                 "the result contract it was frozen against "
+                                                 "is not the current one"))
+                        entry["findings"] += 1
             spec_errors = lock.get("specs_error")
             if isinstance(spec_errors, list):
                 for error in spec_errors:
@@ -1701,6 +1905,7 @@ def command_audit(options):
                         entry["findings"] += 1
 
         before = len(findings)
+        _audit_acceptance(workspace, name, manifest, lock, findings)
         _audit_results(workspace, name, findings)
         entry["findings"] += len(findings) - before
         capabilities.append(entry)
@@ -1716,6 +1921,75 @@ def command_audit(options):
 # --------------------------------------------------------------------------
 # candidates
 # --------------------------------------------------------------------------
+
+def _run_index_entry(run_id, record):
+    """One line of the run ledger; the fields candidate discovery reads."""
+    if not isinstance(record, dict):
+        return None
+    artifacts = record.get("artifacts")
+    return {
+        "id": run_id,
+        "started": record.get("started"),
+        "ok": bool(record.get("ok")),
+        "timeout": bool(record.get("timeout")),
+        "source_sha256": record.get("source_sha256"),
+        "artifacts": artifacts if isinstance(artifacts, list) else [],
+        "artifacts_truncated": bool(record.get("artifacts_truncated")),
+    }
+
+
+def _run_records(runs_root):
+    """The run records, through the ledger when it covers the directories.
+
+    A run directory stays the source of truth.  The ledger is an accelerator and
+    a cache: if any directory is missing from it, the scan reparses the
+    directories and rewrites the ledger.  A failed read is never fatal; the
+    caller gets the records it could read and `scanned` says how many were
+    attempted.
+    """
+    if not runs_root.is_dir():
+        return [], 0
+    directories = sorted(directory for directory in runs_root.glob("run-*")
+                         if directory.is_dir())
+    index_path = runs_root / "index.jsonl"
+    indexed = {}
+    try:
+        for line in index_path.read_text(encoding="utf-8").splitlines():
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict) and _nonempty_string(entry.get("id")):
+                indexed[entry["id"]] = entry
+    except OSError:
+        pass
+    missing = [directory for directory in directories if directory.name not in indexed]
+    if indexed and not missing:
+        records = [(name, entry) for name, entry in indexed.items()
+                   if (runs_root / name).is_dir()]
+        return records, len(records)
+
+    records = []
+    scanned = 0
+    for directory in directories:
+        try:
+            record = json.loads((directory / "run.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        scanned += 1
+        records.append((directory.name, record))
+    try:
+        temporary = index_path.with_suffix(".jsonl.tmp")
+        with temporary.open("w", encoding="utf-8") as stream:
+            for run_id, record in records:
+                entry = _run_index_entry(run_id, record)
+                if entry is not None:
+                    stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        os.replace(temporary, index_path)
+    except OSError:
+        pass
+    return records, scanned
+
 
 def command_candidates(options):
     """Recent successful transactions that look like capabilities to freeze.
@@ -1743,21 +2017,14 @@ def command_candidates(options):
         raise RuntimeError("--limit must be a positive integer")
     runs_root = workspace / ".iax" / "runs"
     groups = {}
-    scanned = 0
-    if runs_root.is_dir():
-        for directory in sorted(runs_root.glob("run-*")):
-            record_path = directory / "run.json"
-            try:
-                record = json.loads(record_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            scanned += 1
-            if not isinstance(record, dict) or not record.get("ok") or record.get("timeout"):
-                continue
-            source_sha256 = record.get("source_sha256")
-            if not _nonempty_string(source_sha256):
-                continue
-            groups.setdefault(source_sha256, []).append((directory.name, record))
+    records, scanned = _run_records(runs_root)
+    for run_id, record in records:
+        if not isinstance(record, dict) or not record.get("ok") or record.get("timeout"):
+            continue
+        source_sha256 = record.get("source_sha256")
+        if not _nonempty_string(source_sha256):
+            continue
+        groups.setdefault(source_sha256, []).append((run_id, record))
 
     frozen = {}
     workflows = workspace / ".iax" / "workflows"
@@ -1865,6 +2132,9 @@ def main(argv=None):
                              "against --workspace), or - for stdin")
     freeze.add_argument("--workspace", required=True)
     freeze.add_argument("--confirmed", action="store_true")
+    freeze.add_argument("--result", default=None,
+                        help="a result.json whose acceptance_checks all pass; default: the "
+                             "recorded run's own result.json")
     freeze.set_defaults(handler=command_freeze)
 
     audit = verbs.add_parser("audit")
@@ -1882,7 +2152,11 @@ def main(argv=None):
 
     options = parser.parse_args(argv)
     try:
-        document, code = options.handler(options)
+        if getattr(options, "verb", None) == "freeze" and Path(options.workspace).is_dir():
+            with workspace_lock(options.workspace, "freeze"):
+                document, code = options.handler(options)
+        else:
+            document, code = options.handler(options)
     except RuntimeError as error:
         return fail(str(error))
     except OSError as error:
