@@ -55,6 +55,19 @@ describe('Workspace path helpers', () => {
     expect(resolveWorkspacePath('/w', '\\\\server\\share')).toBe('\\\\server\\share')
   })
 
+  it('reads a Windows drive path written with a leading separator as the drive path', () => {
+    // Markdown examples show `/absolute/path`; on Windows that becomes `/D:/…`,
+    // which Node's Windows resolver would turn into `D:\D:\…`.
+    expect(resolveWorkspacePath('D:\\dev\\workspace', '/D:/dev/workspace/1/a.iam'))
+      .toBe('D:/dev/workspace/1/a.iam')
+    expect(resolveWorkspacePath('D:/dev/workspace', '\\D:\\x\\a.iam')).toBe('D:\\x\\a.iam')
+    expect(fileAddressFor('s', 'D:\\dev\\workspace', '/D:/dev/workspace/1/a.iam'))
+      .toBe('dsh-resource://file/session/s/D:/dev/workspace/1/a.iam')
+    // A POSIX Session's `/D:/…` is a real path under its root, and stays one.
+    expect(resolveWorkspacePath('/home/u', '/D:/x/a.iam')).toBe('/D:/x/a.iam')
+    expect(resolveWorkspacePath(undefined, '/D:/x/a.iam')).toBe('/D:/x/a.iam')
+  })
+
   it('keeps Windows drive-root and directory joins fully qualified', () => {
     expect(resolveWorkspacePath('C:\\', 'src\\a.ts')).toBe('C:\\src\\a.ts')
     expect(resolveWorkspacePath('C:\\work\\', 'src\\a.ts')).toBe('C:\\work\\src\\a.ts')

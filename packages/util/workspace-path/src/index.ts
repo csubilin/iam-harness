@@ -19,17 +19,31 @@ export function isAbsoluteWorkspacePath(path: string): boolean {
 }
 
 /**
+ * A drive path written with a leading separator (`/D:/x`).
+ *
+ * Markdown examples show an absolute path with a leading slash, and an author
+ * following them on Windows produces this spelling. The separator is not part
+ * of the path: Node's Windows resolver would read it as `D:\D:\x`, and the
+ * document preview refuses any address path that starts with one.
+ */
+function stripSeparatorBeforeDrive(path: string): string {
+  return /^[/\\][A-Za-z]:[/\\]/.test(path) ? path.slice(1) : path
+}
+
+/**
  * Resolve a Workspace-relative path into the Host-facing spelling used by path operations.
  * @param cwd - Session Workspace root, when known.
  * @param path - Absolute or Workspace-relative path; leading `./` segments are dropped when joining.
  * @returns an absolute path when a Workspace root is available, otherwise the original path.
  */
 export function resolveWorkspacePath(cwd: string | undefined, path: string): string {
-  if (isAbsoluteWorkspacePath(path)) return path
-  if (cwd === undefined || cwd === '') return path
+  // A Windows Session's `/D:/…` is the drive path, not a path on another root.
+  const normalized = isWindowsStylePath(cwd ?? '') ? stripSeparatorBeforeDrive(path) : path
+  if (isAbsoluteWorkspacePath(normalized)) return normalized
+  if (cwd === undefined || cwd === '') return normalized
   const separator = isWindowsStylePath(cwd) && cwd.includes('\\') ? '\\' : '/'
   const base = cwd.replace(/[/\\]+$/, '')
-  const relative = path.replace(/^(?:\.?[/\\])+/, '')
+  const relative = normalized.replace(/^(?:\.?[/\\])+/, '')
   return `${base}${separator}${relative}`
 }
 
